@@ -1,0 +1,7 @@
+
+/.venv
+/battle_zones/build
+/battle_zones/battle_zones.egg-info
+*.pyc
+battle_zones/battle_zones/libmagent_zones.so.hash
+battle_zones/battle_zones/libmagent_zones.so

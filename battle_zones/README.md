@@ -1,35 +1,56 @@
-# battle_zones
+# **battle_zones**
 
-MAgent2 `battle` with HP-regeneration zones — **red squares** (no regeneration) and
-**green squares** (2× regeneration) — in two settings:
+**Warning:** This game directory must not be modified under any circumstances. Its integrity is protected by an explicit code of honour.
 
-* `easy`: one fixed, mirror-symmetric layout (training == evaluation);
-* `hard`: a new layout every episode (`HardZoneDistribution`: 1–3 red and 1–3 green
-  squares of side 3–9, uniformly placed, mirrored about the vertical centre line).
+## **Overview**
 
-```bash
+`battle_zones` is a MAgent2 `battle` environment featuring health regeneration zones. Red squares disable health regeneration, while green squares provide a 2× health regeneration multiplier. The environment supports two difficulty settings:
+
+`easy` uses a fixed, mirror-symmetric map. The training and evaluation environments share the same layout.
+
+`hard` generates a new map at the beginning of every episode using `HardZoneDistribution`. Each map contains 1–3 red zones and 1–3 green zones. Each zone is a square with a side length of 3–9 cells. Zone positions are sampled uniformly, subject to the constraint that the layout is mirrored across the vertical centre line.
+
+## **Installation**
+
+Install the required MAgent2 version and the `battle_zones` package:
+
+```terminal
 pip install magent2==0.3.4
-pip install ./battle_zones          # compiles the patched engine with g++ (~10 s)
+pip install ./battle_zones
 ```
+
+The second command compiles the patched C++ engine using `g++` following [this setup](./setup.py). Compilation typically takes approximately 10 seconds.
+
+## **Usage**
+
+The environment is compatible with the PettingZoo `ParallelEnv` API. Each episode starts with 81 agents on each team.
 
 ```python
-import battle_zones as bz
-env = bz.parallel_env("hard")       # PettingZoo ParallelEnv, 81 vs 81
-obs, info = env.reset(seed=0)       # obs[agent]: (13, 13, 7)
+import battle_zones as bzenv = bz.parallel_env("hard")obs, info = env.reset(seed=0)
 ```
 
-* Observation channels: `obstacle, my_team, my_hp, enemy, enemy_hp, red_zone, green_zone`
-  (layout `[y, x, c]`). Global state `env.state()`: `(45, 45, 7)`.
-* Blue observations/actions are mirrored (`mirror_blue=True`), so one policy can play both sides.
-* `env.get_stats()` → alive counts, kills, deaths, winner.
+Each agent's observation has shape `(13, 13, 7)`. The global state returned by `env.state()` has shape `(45, 45, 7)`.
 
-## Engine patch
+### **Observation channels**
 
-`battle_zones/csrc` is the C++ engine of MAgent2 0.3.4 (MIT, see `LICENSE.magent2`) with one
-addition, tagged `[battle_zones]`: a `recover_map` config key holding a per-cell
-regeneration multiplier used in `GridWorld::step` (`Agent::starve(mult)`). The library is
-loaded with hidden symbols / `-Bsymbolic` and swapped into `magent2.gridworld`, so the
-stock MAgent2 Python API is unchanged.
+The observation tensor uses the layout `[y, x, c]`, where `c` indexes the following channels in order:
 
-The env also fixes a stock `magent2` quirk: `reset()` read the team sizes before adding
-agents, so the first `step()` after each reset sent empty action buffers.
+`obstacle, my_team, my_hp, enemy, enemy_hp, red_zone, green_zone`
+
+### **Team symmetry**
+
+Blue team observations and actions are mirrored using `mirror_blue=True`. This allows a single policy to control both teams while preserving the symmetry of the environment.
+
+### **Episode statistics**
+
+`env.get_stats()` returns the episode statistics, including the number of surviving agents, kills, deaths, and the winning team.
+
+## **Engine patch**
+
+The C++ engine is located in `battle_zones/csrc`. It is based on MAgent2 version 0.3.4, licensed under the MIT License. See `LICENSE.magent2` for the original license.
+
+The engine includes one modification, marked with `[battle_zones]`: a `recover_map` configuration key that stores a health regeneration multiplier for each map cell. During `GridWorld::step`, the multiplier is passed to `Agent::starve(mult)` to determine the agent's health regeneration rate.
+
+The patched engine is compiled with hidden symbols and `-Bsymbolic`, then loaded in place of `magent2.gridworld`. This preserves the existing MAgent2 Python API without requiring changes to the standard interface.
+
+The environment also fixes an existing MAgent2 issue in which `reset()` reads team sizes before agents are added. As a result, the first `step()` following each reset would receive empty action buffers. The patched environment corrects this behavior so that the first step receives the expected actions.
