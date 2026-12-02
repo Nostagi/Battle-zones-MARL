@@ -1,0 +1,172 @@
+{
+  "algorithm": "mappo",
+  "family": "policy-based",
+  "spec_version": "v1.0-ADR-001",
+  "smoke_test": false,
+  "device": "Tesla T4",
+  "training_seconds": 3299.09,
+  "easy_seconds": 1080.16,
+  "hard_seconds": 2218.93,
+  "train_seeds": {
+    "easy": 123,
+    "hard": 456
+  },
+  "eval_seed": 20261216,
+  "training_opponent_mode": "pfsp_selfplay_only_no_base_policy",
+  "pfsp_summary": {
+    "easy": {
+      "num_snapshots": 9,
+      "total_added": 9,
+      "win_ema": {
+        "random": 0.999,
+        "snap_1": 1.0,
+        "snap_2": 0.926,
+        "snap_3": 0.991,
+        "snap_4": 0.411,
+        "snap_5": 0.815,
+        "snap_6": 0.894,
+        "snap_7": 0.785,
+        "snap_8": 0.357,
+        "snap_9": 0.383
+      }
+    },
+    "hard": {
+      "num_snapshots": 10,
+      "total_added": 19,
+      "win_ema": {
+        "random": 1.0,
+        "snap_1": 1.0,
+        "snap_11": 0.89,
+        "snap_12": 0.785,
+        "snap_3": 0.575,
+        "snap_13": 0.929,
+        "snap_14": 0.858,
+        "snap_15": 0.647,
+        "snap_16": 0.596,
+        "snap_17": 0.657,
+        "snap_18": 0.591,
+        "snap_19": 0.726
+      }
+    }
+  },
+  "settings": [
+    "easy",
+    "hard"
+  ],
+  "rows": [
+    {
+      "experiment": "easy_to_easy",
+      "setting": "easy",
+      "opponent": "random",
+      "episodes": 20,
+      "eval_seed": 20261216,
+      "status": "evaluated",
+      "metrics": {
+        "setting": "easy",
+        "episodes": 20,
+        "win": 1.0,
+        "draw": 0.0,
+        "loss": 0.0,
+        "kill_pct": 99.93827160493827,
+        "death_pct": 0.0,
+        "kd_ratio": 1619.0,
+        "mean_len": 108.05
+      }
+    },
+    {
+      "experiment": "easy_to_easy",
+      "setting": "easy",
+      "opponent": "base_policy",
+      "episodes": 20,
+      "eval_seed": 20261216,
+      "status": "evaluated",
+      "metrics": {
+        "setting": "easy",
+        "episodes": 20,
+        "win": 0.85,
+        "draw": 0.0,
+        "loss": 0.15,
+        "kill_pct": 96.9753086419753,
+        "death_pct": 86.11111111111111,
+        "kd_ratio": 1.1261648745519712,
+        "mean_len": 235.25
+      }
+    },
+    {
+      "experiment": "hard_to_hard",
+      "setting": "hard",
+      "opponent": "random",
+      "episodes": 50,
+      "eval_seed": 20261216,
+      "status": "evaluated",
+      "metrics": {
+        "setting": "hard",
+        "episodes": 50,
+        "win": 1.0,
+        "draw": 0.0,
+        "loss": 0.0,
+        "kill_pct": 100.0,
+        "death_pct": 0.0,
+        "kd_ratio": 4050.0,
+        "mean_len": 57.78
+      }
+    },
+    {
+      "experiment": "hard_to_hard",
+      "setting": "hard",
+      "opponent": "base_policy",
+      "episodes": 50,
+      "eval_seed": 20261216,
+      "status": "evaluated",
+      "metrics": {
+        "setting": "hard",
+        "episodes": 50,
+        "win": 1.0,
+        "draw": 0.0,
+        "loss": 0.0,
+        "kill_pct": 99.65432098765432,
+        "death_pct": 65.80246913580247,
+        "kd_ratio": 1.5144465290806755,
+        "mean_len": 127.96
+      }
+    },
+    {
+      "experiment": "easy_to_hard",
+      "setting": "hard",
+      "opponent": "random",
+      "episodes": 50,
+      "eval_seed": 20261216,
+      "status": "evaluated",
+      "metrics": {
+        "setting": "hard",
+        "episodes": 50,
+        "win": 1.0,
+        "draw": 0.0,
+        "loss": 0.0,
+        "kill_pct": 99.87654320987654,
+        "death_pct": 0.0,
+        "kd_ratio": 4045.0,
+        "mean_len": 147.1
+      }
+    },
+    {
+      "experiment": "easy_to_hard",
+      "setting": "hard",
+      "opponent": "base_policy",
+      "episodes": 50,
+      "eval_seed": 20261216,
+      "status": "evaluated",
+      "metrics": {
+        "setting": "hard",
+        "episodes": 50,
+        "win": 0.76,
+        "draw": 0.02,
+        "loss": 0.22,
+        "kill_pct": 92.49382716049382,
+        "death_pct": 83.4074074074074,
+        "kd_ratio": 1.1089402013025458,
+        "mean_len": 287.84
+      }
+    }
+  ]
+}
