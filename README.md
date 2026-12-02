@@ -15,14 +15,13 @@ Một số thư mục nền tảng chính của dự án:
 
 ```text
 Game-MARL/
-├── battle_zones/         # Environment huấn luyện.
-│
-├── docs/
-│   ├── enviroment/       # Tài liệu mô tả và hướng dẫn về môi trường game
-│   └── agents/           # Tài liệu chi tiết về các thuật toán RL
-│
-└── notebooks/            # Các notebook hướng dẫn, cài đặt và thử nghiệm
-    └── ...
+├── battle_zones/         # Environment huấn luyện (CẤM sửa đổi)
+├── docs/                 # Tài liệu hệ thống, môi trường & thuật toán RL
+│   ├── architecture.md   # Kiến trúc CTDE, backbone thực thi & hợp đồng giao diện
+│   ├── environment/      # Tài liệu mô tả và hướng dẫn môi trường game
+│   └── agents/           # Cơ sở lý thuyết MARL, Spec & nhật ký ADR
+├── notebooks/            # Các notebook hướng dẫn, cài đặt và thử nghiệm
+└── report/               # Tài nguyên đánh giá, kết quả checkpoint & báo cáo CI
 ```
 
 ## 3. Hướng dẫn cài đặt

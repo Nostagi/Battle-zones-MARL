@@ -1,6 +1,6 @@
 # Thuật toán Independent Proximal Policy Optimization (IPPO)
 
-Tài liệu này trình bày cơ sở lý thuyết, hệ thống phân loại thuật toán, kiến trúc mạng nơ-ron và quy trình huấn luyện chi tiết của thuật toán **Independent Proximal Policy Optimization (IPPO)** trong bối cảnh **Multi-Agent Reinforcement Learning (MARL)** — học tăng cường đa tác tử. Toàn bộ phân tích kỹ thuật và quy trình thực thi được đối chiếu trực tiếp với bản cài đặt tham chiếu trong [`notebooks/starter_kit.ipynb`](../../../notebooks/starter_kit.ipynb) trên môi trường mô phỏng chiến đấu `battle_zones`.
+Tài liệu này trình bày cơ sở lý thuyết, hệ thống phân loại thuật toán, kiến trúc mạng nơ-ron và quy trình huấn luyện chi tiết của thuật toán **Independent Proximal Policy Optimization (IPPO)** trong bối cảnh **Multi-Agent Reinforcement Learning (MARL)** — học tăng cường đa tác tử. Toàn bộ phân tích kỹ thuật và quy trình thực thi được đối chiếu trực tiếp với bản cài đặt tham chiếu trong [`notebooks/starter_kit.ipynb`](../../notebooks/starter_kit.ipynb) trên môi trường mô phỏng chiến đấu `battle_zones`.
 
 ---
 
@@ -195,7 +195,7 @@ Tuy nhiên, nghiên cứu của de Witt et al. (2020) chỉ ra rằng IPPO vẫn
 
 ## 4. Kiến trúc và Kỹ thuật Cài đặt trong `starter_kit.ipynb`
 
-Phần này phân tích các quyết định thiết kế kỹ thuật quan trọng trong bản cài đặt IPPO tại [`notebooks/starter_kit.ipynb`](../../../notebooks/starter_kit.ipynb).
+Phần này phân tích các quyết định thiết kế kỹ thuật quan trọng trong bản cài đặt IPPO tại [`notebooks/starter_kit.ipynb`](../../notebooks/starter_kit.ipynb).
 
 ### 4.1. Kiến trúc mạng `ActorCritic` và cơ chế xuất mô hình `Actor`
 

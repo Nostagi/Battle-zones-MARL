@@ -1,39 +1,49 @@
 # Quy tắc Vận hành Bắt buộc cho AI Agent — Dự án Battle-Zones MARL
 
-Tệp này được hệ thống tự động nạp vào ngữ cảnh làm việc. Mọi AI Agent hoặc phiên hội thoại mới tham gia dự án BẮT BUỘC tuân thủ nghiêm ngặt các nguyên tắc dưới đây trước khi phân tích lỗi hoặc chỉnh sửa mã nguồn.
+Tệp này được hệ thống tự động nạp vào ngữ cảnh làm việc. Mọi AI Agent hoặc phiên hội thoại mới tham gia dự án BẮT BUỘC tuân thủ nghiêm ngặt các nguyên tắc và quy trình dưới đây.
 
 ## 1. Thứ tự Đọc Tài liệu Bắt buộc (Context Onboarding)
 
-Trước khi đề xuất giải pháp hoặc sửa bất kỳ notebook/code nào, Agent phải đọc theo thứ tự:
-1. `ARCHITECTURE.md` — Kiến trúc hệ thống, luồng C++/Python và hợp đồng giao diện.
-2. `docs/project/02_STRICT_RULES_AND_CHECKLIST.md` — Các ranh giới cấm tuyệt đối của bài tập lớn.
-3. `docs/project/03_THEORY_AND_DESIGN_EVOLUTION.md` — Đọc mục **Thiết kế Hiện hành Mới nhất (Current Active Spec)** và **Nhật ký Tiến hóa Thiết kế (ADR)** để không lặp lại các hướng đi cũ đã thất bại.
-4. Thư mục `logs/` — Xem log chạy thực tế gần nhất để dựa trên bằng chứng số liệu (Evidence-Based), tuyệt đối không đoán mò.
+Trước khi phân tích, đề xuất giải pháp hoặc chỉnh sửa bất kỳ notebook/tài liệu nào, Agent phải đọc theo thứ tự:
+1. `docs/architecture.md` — Kiến trúc hệ thống, backbone thực thi và hợp đồng giao diện.
+2. `report/baseline/README.md` — Các ranh giới cấm tuyệt đối và yêu cầu nộp bài của bài tập lớn.
+3. `docs/agents/theory-and-adr.md` — Mục **Thiết kế Hiện hành Mới nhất (Current Active Spec)** và **Nhật ký Tiến hóa Thiết kế (ADR)**.
+4. `report/README.md` và `report/checkpoint/` — Bảng xếp hạng mới nhất, dữ liệu đánh giá (`*_results_A.json`), `run_log.md` và biểu đồ thực tế để dựa trên bằng chứng số liệu (Evidence-Based), tuyệt đối không đoán mò.
+5. `report/ai-guides.md` — Quy ước tổ chức `report/checkpoint/`, mẫu `run_log.md`, script sinh bảng xếp hạng và quy trình GitHub Actions CI.
 
 ## 2. Năm Lệnh Cấm Tuyệt Đối (Hard Constraints)
 
 1. **CẤM sửa đổi gói môi trường `battle_zones/`**: Không chạm vào mã C++ hay Python trong `battle_zones/`.
 2. **CẤM sửa đổi hàm đánh giá chính thức**: Giữ nguyên 100% `EVAL_SEED = 2026_12_16`, `run_episode()`, `evaluate()`, số lượng episodes (20/50/50) và công thức tính điểm.
-3. **CẤM dùng `base_policy_hard.pt` trong huấn luyện**: Tệp `baseline/base_policy_hard.pt` (Staff Base Policy) CHỈ được dùng để chạy đánh giá (`evaluate()`), phân tích hành vi và chẩn đoán lỗi. Tuyệt đối KHÔNG dùng để khởi tạo trọng số (fine-tune) và KHÔNG đưa vào tập đối thủ huấn luyện (`train_one_setting` / `PFSPPool`).
-4. **CẤM vượt ngân sách 60 phút / notebook**: Tổng thời gian huấn luyện cả hai chế độ `easy` + `hard` trong mỗi notebook (`notebooks/A_policy_based.ipynb` và `notebooks/A_value_based.ipynb`) phải `<= 3600` giây trên Kaggle Free GPU, kiểm soát bằng `time.monotonic()`.
+3. **CẤM dùng `base_policy_hard.pt` trong huấn luyện**: Tệp `report/baseline/base_policy_hard.pt` (Staff Base Policy) CHỈ được dùng để chạy đánh giá (`evaluate()`), phân tích hành vi và chẩn đoán lỗi. Tuyệt đối KHÔNG dùng để khởi tạo trọng số (fine-tune) và KHÔNG đưa vào tập đối thủ huấn luyện (`train_one_setting` / `PFSPPool`).
+4. **CẤM vượt ngân sách 60 phút / notebook**: Tổng thời gian huấn luyện cả hai chế độ `easy` + `hard` trong mỗi notebook thuộc `notebooks/Policy-based/*.ipynb` và `notebooks/Value-based/*.ipynb` phải `<= 3600` giây trên Kaggle Free GPU, kiểm soát bằng `time.monotonic()`.
 5. **CẤM vi phạm hợp đồng thực thi phi tập trung (Decentralized Execution)**: Mô hình xuất ra định dạng TorchScript (`.pt`) chỉ được nhận duy nhất tensor quan sát cục bộ `float32 (N, 13, 13, 7)` và trả về logits hữu hạn `float32 (N, 21)` (`torch.isfinite(logits).all() == True`, không dùng `-inf` khi che hành động mà phải dùng `-1e8`). Không được dùng `env.state()` lúc suy luận thi đấu.
 
-## 3. Quy tắc Bất biến khi Thay đổi Thiết kế (Append-Only ADR Protocol)
+## 3. Quy trình Thực hiện Chuẩn
 
-Khi kết quả chạy thực nghiệm trong `logs/` cho thấy cần đổi kiến trúc mạng, hàm phần thưởng, siêu tham số hoặc cơ chế Self-Play:
-- **KHÔNG ĐƯỢC XÓA** mô tả thiết kế cũ hay kết quả thất bại cũ trong `docs/project/03_THEORY_AND_DESIGN_EVOLUTION.md`.
-- **BẮT BUỘC GHI NỐI TIẾP (Append)** một mục `ADR-00X` mới vào cuối phần Nhật ký Tiến hóa Thiết kế theo cấu trúc:
-  1. Phiên bản cũ & Bằng chứng log (trích dẫn file trong `logs/`).
-  2. Nguyên nhân gốc rễ khiến cách cũ chưa tốt.
-  3. Thay đổi mới đề xuất & Cơ sở lý thuyết MARL.
-  4. Cập nhật mục **Current Active Spec** lên phiên bản mới nhất để các phiên làm việc sau nắm bắt ngay.
+### 3.1. Khi Sửa đổi hoặc Tạo mới Notebook (`notebooks/Policy-based/*.ipynb`, `notebooks/Value-based/*.ipynb`)
 
-## 4. Quy trình Kiểm định Trước khi Kết thúc Tác vụ
+1. Đọc kỹ `Current Active Spec` và các `ADR` trong `docs/agents/theory-and-adr.md` cùng số liệu phiên bản gần nhất trong `report/checkpoint/`.
+2. Bảo toàn 100% phần hạ tầng đánh giá chính thức (`EVAL_SEED`, `run_episode`, `evaluate`), cơ chế kiểm soát ngân sách `time.monotonic()` và hợp đồng xuất TorchScript.
+3. Nếu thay đổi kiến trúc mạng, hàm phần thưởng, siêu tham số hoặc cơ chế Self-Play (**Append-Only ADR Protocol**):
+   - **KHÔNG ĐƯỢC XÓA** mô tả thiết kế cũ hay kết quả thất bại trước đó trong `docs/agents/theory-and-adr.md`.
+   - **BẮT BUỘC GHI NỐI TIẾP (Append)** một mục `ADR-00X` mới vào cuối Nhật ký Tiến hóa Thiết kế theo cấu trúc:
+     1. Phiên bản trước & Bằng chứng log (trích dẫn tệp trong `report/checkpoint/<algorithm>/<version>/`).
+     2. Nguyên nhân gốc rễ khiến thiết kế trước chưa đạt kỳ vọng.
+     3. Thay đổi mới đề xuất & Cơ sở lý thuyết MARL.
+     4. Cập nhật mục **Current Active Spec** lên phiên bản mới nhất.
 
-Sau mỗi lần chỉnh sửa `notebooks/A_policy_based.ipynb`, `notebooks/A_value_based.ipynb` hoặc tài liệu dự án, bắt buộc chạy lệnh kiểm thử tự động:
+### 3.2. Khi Bổ sung hoặc Cập nhật Report / Checkpoint Mới (`report/`)
 
-```powershell
-python scripts/verify_and_merge.py --self-test-merge --verify
-```
+1. Tuân thủ đúng quy ước tại `report/ai-guides.md`: tạo thư mục `report/checkpoint/<algorithm>/<version>/` (tên phiên bản tăng dần, vd `v1`, `v1.1`, `v2`).
+2. Chỉ lưu đúng 1 tệp `*_results_A.json` (bắt buộc), kèm tùy chọn `*_training_curves.png` và `run_log.md` (theo template trong `report/ai-guides.md`). **Tuyệt đối không đưa tệp `*.pt` vào `report/checkpoint/`**.
+3. **Không chỉnh sửa tay `report/README.md`**. Sau khi thêm checkpoint, bắt buộc chạy:
+   ```powershell
+   python report/scripts/generate_report_readme.py
+   python report/scripts/generate_report_readme.py --check
+   ```
 
-Chỉ xác nhận hoàn thành khi lệnh trên trả về `[PASS]`. Toàn bộ bình luận mã nguồn, tài liệu `.md` và giải thích cho người dùng sử dụng Tiếng Việt rõ ràng, trực diện, dễ hiểu để phục vụ viết báo cáo IEEE (25%) và phỏng vấn cá nhân (25%).
+## 4. Quy tắc Ngôn ngữ & Kiểm định Trước khi Kết thúc
+
+- Chỉ xác nhận hoàn thành tác vụ khi các lệnh kiểm định liên quan (như `python report/scripts/generate_report_readme.py --check` khi cập nhật `report/`) trả về `[PASS]` hoặc đã kiểm tra đầy đủ tính hợp lệ của liên kết/cấu trúc.
+- Toàn bộ bình luận mã nguồn, tài liệu `.md` và giải thích cho người dùng sử dụng Tiếng Việt rõ ràng, trực diện, dễ hiểu để phục vụ viết báo cáo IEEE (25%) và phỏng vấn cá nhân (25%).
