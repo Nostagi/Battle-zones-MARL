@@ -71,7 +71,7 @@ Workflow kích hoạt khi có thay đổi trong `report/checkpoint/**`, `report/
    python report/scripts/generate_report_readme.py
    python report/scripts/generate_report_readme.py --check
    ```
-4. Nếu có thay đổi kiến trúc, hàm thưởng hoặc siêu tham số so với phiên bản trước, ghi nối tiếp mục `ADR-00X` vào [`docs/agents/theory-and-adr.md`](../docs/agents/theory-and-adr.md).
+4. Nếu có thay đổi kiến trúc, hàm thưởng hoặc siêu tham số so với phiên bản trước, ghi nối tiếp mục `ADR-00X` vào [`docs/agents/[0] ADR.md`](../docs/agents/[0] ADR.md).
 
 ---
 

@@ -7,7 +7,7 @@ Tệp này được hệ thống tự động nạp vào ngữ cảnh làm việ
 Trước khi phân tích, đề xuất giải pháp hoặc chỉnh sửa bất kỳ notebook/tài liệu nào, Agent phải đọc theo thứ tự:
 1. `docs/architecture.md` — Kiến trúc hệ thống, backbone thực thi và hợp đồng giao diện.
 2. `report/baseline/README.md` — Các ranh giới cấm tuyệt đối và yêu cầu nộp bài của bài tập lớn.
-3. `docs/agents/theory-and-adr.md` — Mục **Thiết kế Hiện hành Mới nhất (Current Active Spec)** và **Nhật ký Tiến hóa Thiết kế (ADR)**.
+3. `docs/agents/[0] ADR.md` — Mục **Thiết kế Hiện hành Mới nhất (Current Active Spec)** và **Nhật ký Tiến hóa Thiết kế (ADR)**.
 4. `report/README.md` và `report/checkpoint/` — Bảng xếp hạng mới nhất, dữ liệu đánh giá (`*_results_A.json`), `run_log.md` và biểu đồ thực tế để dựa trên bằng chứng số liệu (Evidence-Based), tuyệt đối không đoán mò.
 5. `report/ai-guides.md` — Quy ước tổ chức `report/checkpoint/`, mẫu `run_log.md`, script sinh bảng xếp hạng và quy trình GitHub Actions CI.
 
@@ -23,10 +23,10 @@ Trước khi phân tích, đề xuất giải pháp hoặc chỉnh sửa bất k
 
 ### 3.1. Khi Sửa đổi hoặc Tạo mới Notebook (`notebooks/Policy-based/*.ipynb`, `notebooks/Value-based/*.ipynb`)
 
-1. Đọc kỹ `Current Active Spec` và các `ADR` trong `docs/agents/theory-and-adr.md` cùng số liệu phiên bản gần nhất trong `report/checkpoint/`.
+1. Đọc kỹ `Current Active Spec` và các `ADR` trong `docs/agents/[0] ADR.md` cùng số liệu phiên bản gần nhất trong `report/checkpoint/`.
 2. Bảo toàn 100% phần hạ tầng đánh giá chính thức (`EVAL_SEED`, `run_episode`, `evaluate`), cơ chế kiểm soát ngân sách `time.monotonic()` và hợp đồng xuất TorchScript.
 3. Nếu thay đổi kiến trúc mạng, hàm phần thưởng, siêu tham số hoặc cơ chế Self-Play (**Append-Only ADR Protocol**):
-   - **KHÔNG ĐƯỢC XÓA** mô tả thiết kế cũ hay kết quả thất bại trước đó trong `docs/agents/theory-and-adr.md`.
+   - **KHÔNG ĐƯỢC XÓA** mô tả thiết kế cũ hay kết quả thất bại trước đó trong `docs/agents/[0] ADR.md`.
    - **BẮT BUỘC GHI NỐI TIẾP (Append)** một mục `ADR-00X` mới vào cuối Nhật ký Tiến hóa Thiết kế theo cấu trúc:
      1. Phiên bản trước & Bằng chứng log (trích dẫn tệp trong `report/checkpoint/<algorithm>/<version>/`).
      2. Nguyên nhân gốc rễ khiến thiết kế trước chưa đạt kỳ vọng.

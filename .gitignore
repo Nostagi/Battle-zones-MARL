@@ -5,3 +5,5 @@
 *.pyc
 battle_zones/battle_zones/libmagent_zones.so.hash
 battle_zones/battle_zones/libmagent_zones.so
+/models
+/notebooks/outputs

@@ -12,12 +12,19 @@ Thư mục chứa các notebook thử nghiệm, huấn luyện và đánh giá c
 
 ## Danh sách notebook
 
+### A. **Baseline**
+
 | Notebook | Nhánh | Chức năng | Ghi chú phiên bản |
 | :--- | :--- | :--- | :--- |
 | [`starter_kit.ipynb`](./starter_kit.ipynb) | Khởi đầu (IPPO) | Làm quen môi trường `battle_zones`, baseline IPPO và quy trình đánh giá chuẩn. | Cấu hình gốc cho Kaggle (`/kaggle/input/...`). |
-| [`Policy-based/mappo.ipynb`](./Policy-based/mappo.ipynb) | Policy-based | Baseline tham khảo MAPPO (`v0.0`). | Đã điều chỉnh để chạy trực tiếp trên máy local. |
-| [`Policy-based/mappo_noone.v1.ipynb`](./Policy-based/mappo_noone.v1.ipynb) | Policy-based | Huấn luyện & đánh giá **MAPPO v1.0** (`SpatialResActor`, `FastCentralCritic`, Zone-HP PBRS, PFSP Self-Play) cho Subtask A & B. | Bản nâng cấp theo `Active Spec v1.0` (`ADR-001`). |
+| [`Policy-based/policy-based-baseline.ipynb`](./Policy-based/mappo.ipynb) | Policy-based | Baseline tham khảo MAPPO (`v0.0`). | Đã điều chỉnh để chạy trực tiếp trên máy local. |
 | [`Value-based/value-based-baseline.ipynb`](./Value-based/value-based-baseline.ipynb) | Value-based | Baseline tham khảo VDN (`v0.0`). | Tham chiếu gốc nhánh Value-based. |
+
+### B. **Implemented**
+
+| Notebook | Nhánh | Chức năng | Ghi chú phiên bản |
+| :--- | :--- | :--- | :--- |
+| [`Policy-based/mappo_noone.v1.ipynb`](./Policy-based/mappo_noone.v1.ipynb) | Policy-based | Huấn luyện & đánh giá **MAPPO v1.0** (`SpatialResActor`, `FastCentralCritic`, Zone-HP PBRS, PFSP Self-Play) cho Subtask A & B. | Bản nâng cấp theo `Active Spec v1.0` (`ADR-001`). |
 | [`Value-based/qmix.v1.ipynb`](./Value-based/qmix.v1.ipynb) | Value-based | Huấn luyện & đánh giá **Masked Monotonic QMIX v1.0** (`DuelingSpatialAgentQ`, Hypernet Mixer, Hybrid Ind-TD, Zone-HP PBRS, PFSP Self-Play) cho Subtask A & B. | Bản nâng cấp theo `Active Spec v1.0` (`ADR-001`). |
 
 ## Hướng dẫn chạy & quản lý đầu ra

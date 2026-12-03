@@ -39,7 +39,7 @@ Game-MARL/
 │   │   ├── description.pdf                        # Đề bài & đặc tả gốc của môi trường
 │   │   └── guide.md                               # Hướng dẫn API, luồng vật lý C++ & ánh xạ hành động
 │   └── agents/
-│       ├── theory-and-adr.md                      # Lý thuyết MARL, Current Active Spec & Nhật ký ADR
+│       ├── [0] ADR.md                  # Lý thuyết MARL, Current Active Spec & Nhật ký ADR
 │       └── ippo.md                                # Phân tích chi tiết thuật toán IPPO từ starter_kit
 ├── notebooks/                                     # Các notebook huấn luyện & thử nghiệm
 │   ├── README.md                                  # Quy ước notebook & hướng dẫn chạy
@@ -173,7 +173,7 @@ Trong PettingZoo `ParallelEnv`, danh sách `env.agents` và từ điển `obs` c
 ### 4.4. Bộ Lấy mẫu Đối thủ Huấn luyện (`Section 4`)
 
 - Trong cấu hình baseline v0.0 (`mappo.ipynb`, `value-based-baseline.ipynb`), hàm `make_opponent_sampler(seed)` cô lập `rng = np.random.default_rng(seed + 900)` và `RandomPolicy(seed=seed + 901)` để sinh đối thủ phe xanh.
-- Trong cấu hình nâng cấp **v1.0** (`mappo_noone.v1.ipynb`, `qmix.v1.ipynb`), việc huấn luyện **TUYỆT ĐỐI KHÔNG sử dụng `base_policy_hard.pt`** mà dùng **PFSP Self-Play Opponent Pool** kết hợp `RandomPolicy` (chi tiết trong [`docs/agents/theory-and-adr.md`](./agents/theory-and-adr.md)).
+- Trong cấu hình nâng cấp **v1.0** (`mappo_noone.v1.ipynb`, `qmix.v1.ipynb`), việc huấn luyện **TUYỆT ĐỐI KHÔNG sử dụng `base_policy_hard.pt`** mà dùng **PFSP Self-Play Opponent Pool** kết hợp `RandomPolicy` (chi tiết trong [`docs/agents/[0] ADR.md](./agents/[0] ADR.md)).
 
 ### 4.5. Động cơ Đánh giá Chuẩn hóa & Xuất Báo cáo (`Section 3` & `Section 9`)
 
