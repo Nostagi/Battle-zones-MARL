@@ -1,0 +1,55 @@
+name: Sync Notebooks from src
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - "src/**"
+      - "scripts/sync_notebooks.py"
+      - "notebooks/**/*.ipynb"
+      - ".github/workflows/sync-notebooks.yml"
+  pull_request:
+    paths:
+      - "src/**"
+      - "scripts/sync_notebooks.py"
+      - "notebooks/**/*.ipynb"
+      - ".github/workflows/sync-notebooks.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-notebooks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Check notebook sync on Pull Request
+        if: github.event_name == 'pull_request'
+        run: python scripts/sync_notebooks.py --check
+
+      - name: Sync notebooks from src on Push
+        if: github.event_name != 'pull_request'
+        run: |
+          python scripts/sync_notebooks.py
+          python scripts/sync_notebooks.py --check
+
+      - name: Commit updated notebooks
+        if: github.event_name != 'pull_request'
+        run: |
+          if ! git diff --quiet notebooks/; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add notebooks/
+            git commit -m "chore(notebooks): sync notebooks from src [skip ci]"
+            git push
+          fi

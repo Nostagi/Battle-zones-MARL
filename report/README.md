@@ -1,6 +1,6 @@
 # Báo cáo Tổng hợp Checkpoint & Bảng Xếp hạng Thuật toán
 
-> **Tệp được tạo tự động bởi CI** thông qua [`report/scripts/generate_report_readme.py`](./scripts/generate_report_readme.py). Không chỉnh sửa trực tiếp tệp này; xem quy ước cập nhật tại [`report/ai-guides.md`](./ai-guides.md).
+> **Tệp được tạo tự động bởi CI** thông qua [`scripts/generate_report.py`](../scripts/generate_report.py). Không chỉnh sửa trực tiếp tệp này; xem quy ước cập nhật tại [`report/ai-guides.md`](./ai-guides.md).
 
 ## Bảng Xếp hạng Phiên bản Mới nhất (Đối đầu `base_policy`, ưu tiên `hard_to_hard` → `easy_to_hard` → `easy_to_easy` ↓)
 
@@ -16,5 +16,5 @@
 - **Kiểm tra local trước khi push:**
 
 ```bash
-python report/scripts/generate_report_readme.py --check
+python scripts/generate_report.py --check
 ```
