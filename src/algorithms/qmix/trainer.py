@@ -1,10 +1,11 @@
-"""`QMIXTrainer`: suy luận epsilon-greedy hợp lệ + cập nhật Double QMIX trên RolloutBuffer."""
+"""`QMIXTrainer`: suy luận epsilon-greedy hợp lệ + cập nhật Double QMIX trên giao diện `BaseBuffer`."""
 
 from __future__ import annotations
 
 import copy
 import time
 
+import battle_zones as bz
 import numpy as np
 import torch
 import torch.nn as nn
@@ -12,7 +13,7 @@ import torch.nn.functional as F
 
 from src.algorithms.qmix.config import QMIXConfig
 from src.algorithms.qmix.net import QMIXBundle, VFLIP_ACTION, VFLIP_SLOT_PERM
-from src.common.buffers.rollout_buffer import RolloutBuffer
+from src.common.buffers.base import BaseBuffer
 from src.common.utils import DEVICE
 
 
@@ -43,7 +44,7 @@ class QMIXTrainer:
 
     @torch.no_grad()
     def act(self, obs_batch: np.ndarray | torch.Tensor) -> torch.Tensor:
-        """Chọn hành động epsilon-greedy trong tập hành động hợp lệ cho toàn bộ (E, N) tác tử."""
+        """Chọn hành động epsilon-greedy trên toàn 21 hành động cho (E, N) tác tử."""
         self.model.eval()
         num_envs, num_agents = obs_batch.shape[:2]
         obs_t = torch.as_tensor(obs_batch, dtype=torch.float32, device=self.device)
@@ -53,10 +54,9 @@ class QMIXTrainer:
         greedy_actions = q_values.argmax(dim=-1)
 
         if self.cur_eps > 0.0:
-            valid_mask = self.model.agent_q.valid_action_mask(obs_flat)
-            rand_legal = torch.multinomial(valid_mask, num_samples=1).squeeze(-1)
+            rand_actions = torch.randint(0, bz.N_ACTIONS, (num_envs * num_agents,), device=self.device)
             explore_mask = torch.rand(num_envs * num_agents, device=self.device) < self.cur_eps
-            actions = torch.where(explore_mask, rand_legal, greedy_actions)
+            actions = torch.where(explore_mask, rand_actions, greedy_actions)
         else:
             actions = greedy_actions
         return actions.view(num_envs, num_agents)
@@ -84,55 +84,20 @@ class QMIXTrainer:
         for tp, op in zip(self.target.parameters(), self.model.parameters()):
             tp.data.mul_(1.0 - tau).add_(op.data, alpha=tau)
 
-    @staticmethod
-    def _gather_next(
-        flat_tensor: torch.Tensor,
-        last_tensor: torch.Tensor,
-        sel: torch.Tensor,
-        num_envs: int,
-        total_steps: int,
-        dev: torch.device,
-        non_blocking: bool,
-    ) -> torch.Tensor:
-        """Lấy phần tử bước kế tiếp (t+1, e) từ buffer hoặc từ `last_tensor` nếu đang ở cuối rollout."""
-        next_idx = sel + num_envs
-        from_buf = next_idx < total_steps
-        out = flat_tensor[next_idx.clamp(max=total_steps - 1)].to(dev, non_blocking=non_blocking)
-        if not bool(from_buf.all()):
-            last_rows = ~from_buf
-            env_idx = (sel[last_rows] % num_envs).to(last_tensor.device)
-            out[last_rows.to(dev)] = last_tensor[env_idx].to(dev, non_blocking=non_blocking)
-        return out
-
     def update(
         self,
-        buffer: RolloutBuffer,
-        last_obs: torch.Tensor,
-        last_state: torch.Tensor,
-        last_alive: torch.Tensor,
+        buffer: BaseBuffer,
+        last_obs: torch.Tensor | None = None,
+        last_state: torch.Tensor | None = None,
+        last_alive: torch.Tensor | None = None,
         deadline: float | None = None,
     ) -> dict:
-        t_filled = buffer.step
-        if t_filled == 0:
+        if len(buffer) == 0:
             return {"loss": 0.0, "qmix_loss": 0.0, "ind_loss": 0.0}
 
         self.model.train()
-        num_envs = buffer.E
         num_agents = buffer.N
-        total_steps = t_filled * num_envs
         dev = self.device
-        non_blocking = dev != buffer.device
-
-        obs_flat = buffer.obs[:t_filled].reshape(total_steps, num_agents, *buffer.obs_shape)
-        state_flat = buffer.state[:t_filled].reshape(total_steps, *buffer.state_shape)
-        act_flat = buffer.actions[:t_filled].reshape(total_steps, num_agents)
-        rew_flat = buffer.rewards[:t_filled].reshape(total_steps, num_agents)
-        mask_flat = buffer.masks[:t_filled].reshape(total_steps, num_agents)
-        done_flat = buffer.dones[:t_filled].reshape(total_steps, num_agents)
-
-        last_obs_t = torch.as_tensor(last_obs, dtype=torch.float32)
-        last_state_t = torch.as_tensor(last_state, dtype=torch.float32)
-        last_alive_t = torch.as_tensor(last_alive, dtype=torch.float32)
 
         total_loss = total_qmix = total_ind = 0.0
         updates = 0
@@ -140,22 +105,15 @@ class QMIXTrainer:
         for _ in range(self.cfg.epochs):
             if deadline is not None and time.monotonic() + 1.0 >= deadline:
                 break
-            perm = torch.randperm(total_steps, device=buffer.device)
-            for start in range(0, total_steps, self.cfg.minibatch_size):
+            for ob, s15_b, ac_b, r_ind_b, m_b, d_ind_b, nob, ns15_b, nm_b in buffer.iter_transition_minibatches(
+                self.cfg.minibatch_size,
+                last_obs=last_obs,
+                last_state=last_state,
+                last_alive=last_alive,
+                target_device=dev,
+            ):
                 if deadline is not None and time.monotonic() + 1.0 >= deadline:
                     break
-                sel = perm[start : start + self.cfg.minibatch_size]
-
-                ob = obs_flat[sel].to(dev, non_blocking=non_blocking)
-                s15_b = state_flat[sel].to(dev, non_blocking=non_blocking)
-                ac_b = act_flat[sel].to(dev, non_blocking=non_blocking)
-                r_ind_b = rew_flat[sel].to(dev, non_blocking=non_blocking)
-                m_b = mask_flat[sel].to(dev, non_blocking=non_blocking)
-                d_ind_b = done_flat[sel].to(dev, non_blocking=non_blocking)
-
-                nob = self._gather_next(obs_flat, last_obs_t, sel, num_envs, total_steps, dev, non_blocking)
-                ns15_b = self._gather_next(state_flat, last_state_t, sel, num_envs, total_steps, dev, non_blocking)
-                nm_b = self._gather_next(mask_flat, last_alive_t, sel, num_envs, total_steps, dev, non_blocking)
 
                 d_ep_b = (d_ind_b > 0.5).all(dim=-1).float()
                 r_team_b = r_ind_b.sum(dim=-1) / m_b.sum(dim=-1).clamp(min=1.0)

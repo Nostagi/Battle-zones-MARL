@@ -34,7 +34,7 @@ NOTEBOOK_CONFIGS: list[dict[str, Any]] = [
                 ],
             },
             {"section": "## 6.", "header": "### B.", "sources": "src/common/pfsp_pool.py"},
-            {"section": "## 6.", "header": "### C.", "sources": "src/common/buffers/rollout_buffer.py"},
+            {"section": "## 6.", "header": "### C.", "sources": ["src/common/buffers/base.py", "src/common/buffers/rollout_buffer.py"]},
             {"section": "## 6.", "header": "### D.", "sources": "src/algorithms/mappo/trainer.py"},
             {
                 "section": "## 6.",
@@ -58,7 +58,16 @@ NOTEBOOK_CONFIGS: list[dict[str, Any]] = [
                 ],
             },
             {"section": "## 6.", "header": "### B.", "sources": "src/common/pfsp_pool.py"},
-            {"section": "## 6.", "header": "### C.", "sources": "src/common/buffers/rollout_buffer.py"},
+            {
+                "section": "## 6.",
+                "header": "### C.",
+                "sources": [
+                    "src/common/buffers/base.py",
+                    "src/common/buffers/rollout_buffer.py",
+                    "src/common/buffers/replay_buffer.py",
+                    "src/common/buffers/mixed_buffer.py",
+                ],
+            },
             {"section": "## 6.", "header": "### D.", "sources": "src/algorithms/qmix/trainer.py"},
             {
                 "section": "## 6.",

@@ -35,10 +35,6 @@ def train_one_setting(setting: str, seed: int, budget_seconds: float, cfg: MAPPO
     )
 
     batch = envs.reset_all()
-    opponents = [
-        opponent_pool.sample_opponent(warmup_only=True, random_prob=cfg.random_opponent_prob)
-        for _ in range(num_envs)
-    ]
 
     start = time.monotonic()
     deadline = start + budget_seconds
@@ -71,6 +67,25 @@ def train_one_setting(setting: str, seed: int, budget_seconds: float, cfg: MAPPO
                 last_snap_iter = iteration
                 print(f"[MAPPO {setting}] Thêm snapshot tại it={iteration}")
 
+            # Tính tỉ lệ RandomPolicy: 1.0 trong warmup, giảm tuyến tính về 0 trong `random_decay_mult * warmup_frac`
+            decay_span = cfg.warmup_frac * cfg.random_decay_mult
+            if not selfplay_enabled:
+                random_prob = 1.0
+            elif decay_span > 0.0:
+                random_prob = max(0.0, 1.0 - (progress - cfg.warmup_frac) / decay_span)
+            else:
+                random_prob = 0.0
+
+            # Lấy mẫu đối thủ mới đầu mỗi rollout và lưu (kill, death) lúc bắt đầu tiếp quản
+            opponents = opponent_pool.sample_opponents(
+                num_envs,
+                warmup_only=not selfplay_enabled,
+                heuristic_count=cfg.heuristic_count,
+                heuristic_window=cfg.heuristic_window,
+                random_prob=random_prob,
+            )
+            opp_start_kd = envs.get_kill_deaths()
+
             # ---------------- PHA 1: THU THẬP ROLLOUT ĐỒNG THỜI TRÊN E MÔI TRƯỜNG ----------------
             for _step in range(rollout_len):
                 actions_tensor, log_probs_tensor, values_tensor = trainer.act_and_value(batch.obs_red, batch.state)
@@ -79,12 +94,20 @@ def train_one_setting(setting: str, seed: int, budget_seconds: float, cfg: MAPPO
                     batch,
                     actions_tensor,
                     opponents,
-                    opponent_pool,
-                    selfplay_enabled,
-                    cfg,
                 )
                 env_steps += num_envs
-                episodes.extend(done_eps)
+                for env_idx, stats in done_eps:
+                    episodes.append(stats)
+                    start_k, start_d = opp_start_kd[env_idx]
+                    opponent_pool.update_outcome(
+                        opponents[env_idx][0],
+                        start_kills=start_k,
+                        start_deaths=start_d,
+                        end_kills=stats["red_kills"],
+                        end_deaths=stats["red_deaths"],
+                        team_size=stats["n_red"],
+                    )
+                    opp_start_kd[env_idx] = (0, 0)
 
                 if trunc_batch is not None:
                     trunc_indices, obs_tr, alive_tr, state_tr = trunc_batch
@@ -102,6 +125,18 @@ def train_one_setting(setting: str, seed: int, budget_seconds: float, cfg: MAPPO
                     batch.alive_red,
                 )
                 batch = next_batch
+
+            # Cập nhật performance cho các đối thủ khi kết thúc rollout
+            for env_idx, (end_k, end_d) in enumerate(envs.get_kill_deaths()):
+                start_k, start_d = opp_start_kd[env_idx]
+                opponent_pool.update_outcome(
+                    opponents[env_idx][0],
+                    start_kills=start_k,
+                    start_deaths=start_d,
+                    end_kills=end_k,
+                    end_deaths=end_d,
+                    team_size=envs.num_agents,
+                )
 
             # ---------------- PHA 2: TÍNH GAE CUỐI ROLLOUT ----------------
             last_values = trainer.bootstrap_values(batch.obs_red, batch.alive_red, batch.state)
@@ -135,7 +170,7 @@ def train_one_setting(setting: str, seed: int, budget_seconds: float, cfg: MAPPO
             if iteration % cfg.print_every == 0:
                 print(
                     f"[MAPPO {setting}] {entry['minutes']:5.1f}min ({progress * 100:5.1f}%) | "
-                    f"it={iteration:4d} | steps={env_steps:7d} | eps={len(episodes):4d}\n\t"
+                    f"it={iteration:4d} | steps={env_steps:7d} | eps={len(episodes):4d} | "
                     f"win={entry['win'] * 100:5.1f}% | "
                     f"kill={entry['kill_pct']:5.1f}% | death={entry['death_pct']:5.1f}% | "
                     f"K/D={entry['kd']:.2f}\n\t"

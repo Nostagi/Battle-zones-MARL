@@ -10,10 +10,58 @@ import torch
 from src.algorithms.qmix.config import QMIXConfig, QMIX_CFG
 from src.algorithms.qmix.net import QMIXBundle, QToLogits
 from src.algorithms.qmix.trainer import QMIXTrainer
+from src.common.buffers.base import BaseBuffer
+from src.common.buffers.mixed_buffer import MixedBuffer
+from src.common.buffers.replay_buffer import ReplayBuffer
 from src.common.buffers.rollout_buffer import RolloutBuffer
 from src.common.multi_env import MultiEnv
 from src.common.pfsp_pool import PFSPPool
 from src.common.utils import DEVICE, seed_everything
+
+
+def _build_qmix_buffer(envs: MultiEnv, cfg: QMIXConfig) -> BaseBuffer:
+    """Khởi tạo buffer theo tùy chọn `cfg.buffer_type` (`rollout`, `replay`, `mixed`)."""
+    buffer_device = cfg.buffer_device if cfg.buffer_device is not None else DEVICE
+    buf_type = str(cfg.buffer_type).lower()
+    if buf_type == "rollout":
+        return RolloutBuffer(
+            rollout_len=cfg.rollout_len,
+            num_envs=cfg.num_envs,
+            num_agents=envs.num_agents,
+            obs_shape=envs.obs_shape,
+            state_shape=envs.state_shape,
+            device=buffer_device,
+        )
+    if buf_type == "replay":
+        steps_per_epoch = (
+            cfg.replay_steps_per_epoch
+            if cfg.replay_steps_per_epoch is not None
+            else cfg.rollout_len * cfg.num_envs
+        )
+        return ReplayBuffer(
+            capacity=cfg.replay_capacity,
+            num_envs=cfg.num_envs,
+            num_agents=envs.num_agents,
+            obs_shape=envs.obs_shape,
+            state_shape=envs.state_shape,
+            device=cfg.replay_device if cfg.replay_device is not None else buffer_device,
+            storage_dtype=cfg.replay_storage_dtype,
+            steps_per_epoch=steps_per_epoch,
+        )
+    if buf_type == "mixed":
+        return MixedBuffer(
+            rollout_len=cfg.rollout_len,
+            num_envs=cfg.num_envs,
+            num_agents=envs.num_agents,
+            batch_size=cfg.mixed_batch_size,
+            replay_capacity=cfg.replay_capacity,
+            obs_shape=envs.obs_shape,
+            state_shape=envs.state_shape,
+            rollout_device=buffer_device,
+            replay_device=cfg.replay_device if cfg.replay_device is not None else buffer_device,
+            storage_dtype=cfg.replay_storage_dtype,
+        )
+    raise ValueError(f"buffer_type không hợp lệ: {cfg.buffer_type!r}. Chọn 'rollout', 'replay' hoặc 'mixed'.")
 
 
 def train_one_setting(setting: str, seed: int, budget_seconds: float, cfg: QMIXConfig = QMIX_CFG):
@@ -25,21 +73,9 @@ def train_one_setting(setting: str, seed: int, budget_seconds: float, cfg: QMIXC
     model = QMIXBundle(n_agents=envs.num_agents)
     trainer = QMIXTrainer(model, cfg, device=DEVICE)
     opponent_pool = PFSPPool(seed, max_snapshots=cfg.max_snapshots)
-    buffer_device = cfg.buffer_device if cfg.buffer_device is not None else DEVICE
-    buffer = RolloutBuffer(
-        rollout_len,
-        num_envs,
-        envs.num_agents,
-        obs_shape=envs.obs_shape,
-        state_shape=envs.state_shape,
-        device=buffer_device,
-    )
+    buffer = _build_qmix_buffer(envs, cfg)
 
     batch = envs.reset_all()
-    opponents = [
-        opponent_pool.sample_opponent(warmup_only=True, random_prob=cfg.random_opponent_prob)
-        for _ in range(num_envs)
-    ]
     zero_log_probs = torch.zeros((num_envs, envs.num_agents), dtype=torch.float32, device=DEVICE)
     zero_values = torch.zeros((num_envs, envs.num_agents), dtype=torch.float32, device=DEVICE)
 
@@ -75,6 +111,25 @@ def train_one_setting(setting: str, seed: int, budget_seconds: float, cfg: QMIXC
                 last_snap_iter = iteration
                 print(f"[QMIX {setting}] Thêm snapshot #{opponent_pool.count} tại it={iteration}")
 
+            # Tính tỉ lệ RandomPolicy: 1.0 trong warmup, giảm tuyến tính về 0 trong `random_decay_mult * warmup_frac`
+            decay_span = cfg.warmup_frac * cfg.random_decay_mult
+            if not selfplay_enabled:
+                random_prob = 1.0
+            elif decay_span > 0.0:
+                random_prob = max(0.0, 1.0 - (progress - cfg.warmup_frac) / decay_span)
+            else:
+                random_prob = 0.0
+
+            # Lấy mẫu đối thủ mới đầu mỗi rollout và lưu (kill, death) lúc bắt đầu tiếp quản
+            opponents = opponent_pool.sample_opponents(
+                num_envs,
+                warmup_only=not selfplay_enabled,
+                heuristic_count=cfg.heuristic_count,
+                heuristic_window=cfg.heuristic_window,
+                random_prob=random_prob,
+            )
+            opp_start_kd = envs.get_kill_deaths()
+
             # ---------------- PHA 1: THU THẬP ROLLOUT ĐỒNG THỜI TRÊN E MÔI TRƯỜNG ----------------
             for _step in range(rollout_len):
                 actions_tensor = trainer.act(batch.obs_red)
@@ -83,12 +138,20 @@ def train_one_setting(setting: str, seed: int, budget_seconds: float, cfg: QMIXC
                     batch,
                     actions_tensor,
                     opponents,
-                    opponent_pool,
-                    selfplay_enabled,
-                    cfg,
                 )
                 env_steps += num_envs
-                episodes.extend(done_eps)
+                for env_idx, stats in done_eps:
+                    episodes.append(stats)
+                    start_k, start_d = opp_start_kd[env_idx]
+                    opponent_pool.update_outcome(
+                        opponents[env_idx][0],
+                        start_kills=start_k,
+                        start_deaths=start_d,
+                        end_kills=stats["red_kills"],
+                        end_deaths=stats["red_deaths"],
+                        team_size=stats["n_red"],
+                    )
+                    opp_start_kd[env_idx] = (0, 0)
 
                 if trunc_batch is not None:
                     trunc_indices, obs_tr, alive_tr, _state_tr = trunc_batch
@@ -104,8 +167,23 @@ def train_one_setting(setting: str, seed: int, budget_seconds: float, cfg: QMIXC
                     zero_values,
                     dones_batch,
                     batch.alive_red,
+                    next_obs=next_batch.obs_red,
+                    next_state=next_batch.state,
+                    next_masks=next_batch.alive_red,
                 )
                 batch = next_batch
+
+            # Cập nhật performance cho các đối thủ khi kết thúc rollout
+            for env_idx, (end_k, end_d) in enumerate(envs.get_kill_deaths()):
+                start_k, start_d = opp_start_kd[env_idx]
+                opponent_pool.update_outcome(
+                    opponents[env_idx][0],
+                    start_kills=start_k,
+                    start_deaths=start_d,
+                    end_kills=end_k,
+                    end_deaths=end_d,
+                    team_size=envs.num_agents,
+                )
 
             # ---------------- PHA 2: CẬP NHẬT DOUBLE QMIX & GHI NHẬT KÝ ----------------
             metrics = trainer.update(
@@ -139,12 +217,12 @@ def train_one_setting(setting: str, seed: int, budget_seconds: float, cfg: QMIXC
             history.append(entry)
             if iteration % cfg.print_every == 0:
                 print(
-                    f"[QMIX {setting}] progress={progress * 100:5.1f}% as {entry['minutes']:5.1f}m | "
-                    f"it={iteration:4d} | steps={env_steps:7d} | eps={len(episodes):4d}\n\t\t"
+                    f"[QMIX {setting}] {entry['minutes']:5.1f}min ({progress * 100:5.1f}%) | "
+                    f"it={iteration:4d} | steps={env_steps:7d} | eps={len(episodes):4d} | "
                     f"win={entry['win'] * 100:5.1f}% | "
                     f"kill={entry['kill_pct']:5.1f}% | death={entry['death_pct']:5.1f}% | "
-                    f"K/D={entry['kd']:.2f}\n\t\t"
-                    f"epsilon_greedy={entry['epsilon']:.2f} \n\t\t"
+                    f"K/D={entry['kd']:.2f}\n\t"
+                    f"epsilon_greedy={entry['epsilon']:.2f} \n\t"
                     f"loss={entry['loss']:.4f} (qmix={entry['qmix_loss']:.4f}, individual={entry['ind_loss']:.4f})"
                 )
 
