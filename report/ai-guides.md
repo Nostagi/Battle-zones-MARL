@@ -11,15 +11,16 @@ report/
 ├── README.md                                  # Bảng xếp hạng tự động sinh bởi CI (KHÔNG sửa tay)
 ├── ai-guides.md                               # Tài liệu hướng dẫn này
 ├── baseline/                                  # Tài nguyên đề bài công bố (chỉ đọc / đánh giá)
-├── checkpoint/
-│   └── <algorithm>/                           # Tên thuật toán viết thường (vd: mappo, qmix)
-│       └── <version>/                         # Phiên bản (vd: v1, v1_noone, v1.1, v2)
-│           ├── <algo>_results_A.json          # [BẮT BUỘC] Đúng 1 tệp JSON kết quả đánh giá
-│           ├── <algo>_training_curves.png     # [TÙY CHỌN] Biểu đồ quá trình huấn luyện
-│           └── run_log.md                     # [TÙY CHỌN] Nhật ký train_tail & hành vi chiến thuật
-└── scripts/
-    ├── generate_report_readme.py              # Script CI kiểm định checkpoint & sinh report/README.md
-    └── verify_and_merge.py                    # Kiểm thử notebook & gộp results_A.json
+└── checkpoint/
+    └── <algorithm>/                           # Tên thuật toán viết thường (vd: mappo, qmix)
+        └── <version>/                         # Phiên bản (vd: v1, v1_noone, v1.1, v2)
+            ├── <algo>_results_A.json          # [BẮT BUỘC] Đúng 1 tệp JSON kết quả đánh giá
+            ├── <algo>_training_curves.png     # [TÙY CHỌN] Biểu đồ quá trình huấn luyện
+            └── run_log.md                     # [TÙY CHỌN] Nhật ký train_tail & hành vi chiến thuật
+
+scripts/
+├── generate_report.py                         # Script CI kiểm định checkpoint & sinh report/README.md
+└── sync_notebooks.py                          # Script CI đồng bộ src/ vào ## 5 và ## 6 của notebook
 ```
 
 ### Quy tắc Bắt buộc đối với `report/checkpoint/`
@@ -31,7 +32,7 @@ report/
 
 ---
 
-## 2. Script Sinh Báo cáo CI (`report/scripts/generate_report_readme.py`)
+## 2. Script Sinh Báo cáo CI (`scripts/generate_report.py`)
 
 Script chạy bằng Python 3 chuẩn (không cần thư viện ngoài) và thực hiện 3 nhiệm vụ:
 
@@ -44,21 +45,21 @@ Script chạy bằng Python 3 chuẩn (không cần thư viện ngoài) và th�
 3. **Sinh hoặc kiểm tra `report/README.md`:**
    - Cập nhật `report/README.md`:
      ```bash
-     python report/scripts/generate_report_readme.py
+     python scripts/generate_report.py
      ```
    - Kiểm tra đồng bộ cho CI (trả về mã lỗi `1` nếu `report/README.md` bị lệch):
      ```bash
-     python report/scripts/generate_report_readme.py --check
+     python scripts/generate_report.py --check
      ```
 
 ---
 
 ## 3. Quy trình GitHub Actions CI (`.github/workflows/report-ci.yml`)
 
-Workflow kích hoạt khi có thay đổi trong `report/checkpoint/**`, `report/scripts/generate_report_readme.py`, `report/README.md`, hoặc `.github/workflows/report-ci.yml` (và hỗ trợ chạy thủ công qua `workflow_dispatch`):
+Workflow kích hoạt khi có thay đổi trong `report/checkpoint/**`, `scripts/generate_report.py`, `report/README.md`, hoặc `.github/workflows/report-ci.yml` (và hỗ trợ chạy thủ công qua `workflow_dispatch`):
 
-- **Trên Pull Request (`pull_request`):** Chạy `python report/scripts/generate_report_readme.py --check` để đảm bảo `report/README.md` đồng bộ với checkpoint mới và không vi phạm quy tắc `*.pt` / ngân sách thời gian.
-- **Trên Push vào `main`/`master` (`push`) hoặc `workflow_dispatch`:** Chạy `generate_report_readme.py` để tự động cập nhật `report/README.md`, chạy lại `--check`, và tự động commit nếu `report/README.md` có thay đổi (`chore(report): update report/README.md [skip ci]`).
+- **Trên Pull Request (`pull_request`):** Chạy `python scripts/generate_report.py --check` để đảm bảo `report/README.md` đồng bộ với checkpoint mới và không vi phạm quy tắc `*.pt` / ngân sách thời gian.
+- **Trên Push vào `main`/`master` (`push`) hoặc `workflow_dispatch`:** Chạy `generate_report.py` để tự động cập nhật `report/README.md`, chạy lại `--check`, và tự động commit nếu `report/README.md` có thay đổi (`chore(report): update report/README.md [skip ci]`).
 
 ---
 
@@ -68,8 +69,8 @@ Workflow kích hoạt khi có thay đổi trong `report/checkpoint/**`, `report/
 2. Đặt tệp `*_results_A.json` (và tùy chọn `*_training_curves.png`, `run_log.md`) vào thư mục mới; tuyệt đối không đưa file `*.pt` vào.
 3. **Không sửa tay `report/README.md`**. Luôn chạy:
    ```bash
-   python report/scripts/generate_report_readme.py
-   python report/scripts/generate_report_readme.py --check
+   python scripts/generate_report.py
+   python scripts/generate_report.py --check
    ```
 4. Nếu có thay đổi kiến trúc, hàm thưởng hoặc siêu tham số so với phiên bản trước, ghi nối tiếp mục `ADR-00X` vào [`docs/agents/[0] ADR.md`](../docs/agents/[0] ADR.md).
 

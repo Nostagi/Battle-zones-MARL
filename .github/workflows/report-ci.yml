@@ -7,13 +7,13 @@ on:
       - master
     paths:
       - "report/checkpoint/**"
-      - "report/scripts/generate_report_readme.py"
+      - "scripts/generate_report.py"
       - "report/README.md"
       - ".github/workflows/report-ci.yml"
   pull_request:
     paths:
       - "report/checkpoint/**"
-      - "report/scripts/generate_report_readme.py"
+      - "scripts/generate_report.py"
       - "report/README.md"
       - ".github/workflows/report-ci.yml"
   workflow_dispatch:
@@ -35,13 +35,13 @@ jobs:
 
       - name: Verify report/README.md on Pull Request
         if: github.event_name == 'pull_request'
-        run: python report/scripts/generate_report_readme.py --check
+        run: python scripts/generate_report.py --check
 
       - name: Generate and verify report/README.md on Push
         if: github.event_name != 'pull_request'
         run: |
-          python report/scripts/generate_report_readme.py
-          python report/scripts/generate_report_readme.py --check
+          python scripts/generate_report.py
+          python scripts/generate_report.py --check
 
       - name: Commit updated report/README.md
         if: github.event_name != 'pull_request'

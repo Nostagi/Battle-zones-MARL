@@ -19,8 +19,10 @@ Game-MARL/
 ├── docs/                 # Tài liệu hệ thống, môi trường & thuật toán RL
 │   ├── architecture.md   # Kiến trúc CTDE, backbone thực thi & hợp đồng giao diện
 │   ├── environment/      # Tài liệu mô tả và hướng dẫn môi trường game
-│   └── agents/           # Cơ sở lý thuyết MARL, Spec & nhật ký ADR
+│   └── algorithms/       # Cơ sở lý thuyết MARL, Spec & nhật ký ADR
+├── src/                  # Mã nguồn chuẩn hóa (common + algorithms) đồng bộ sang notebooks
 ├── notebooks/            # Các notebook hướng dẫn, cài đặt và thử nghiệm
+├── scripts/              # Script CI kiểm định report và đồng bộ src -> notebooks
 └── report/               # Tài nguyên đánh giá, kết quả checkpoint & báo cáo CI
 ```
 

@@ -10,7 +10,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent
 REPORT_DIR = REPO_ROOT / "report"
 CHECKPOINT_DIR = REPORT_DIR / "checkpoint"
 README_PATH = REPORT_DIR / "README.md"
@@ -203,7 +203,7 @@ def render_readme(entries: list[CheckpointEntry]) -> str:
     lines = [
         "# Báo cáo Tổng hợp Checkpoint & Bảng Xếp hạng Thuật toán",
         "",
-        "> **Tệp được tạo tự động bởi CI** thông qua [`report/scripts/generate_report_readme.py`](./scripts/generate_report_readme.py). "
+        "> **Tệp được tạo tự động bởi CI** thông qua [`scripts/generate_report.py`](../scripts/generate_report.py). "
         "Không chỉnh sửa trực tiếp tệp này; xem quy ước cập nhật tại [`report/ai-guides.md`](./ai-guides.md).",
         "",
         "## Bảng Xếp hạng Phiên bản Mới nhất (Đối đầu `base_policy`, ưu tiên `hard_to_hard` → `easy_to_hard` → `easy_to_easy` ↓)",
@@ -238,7 +238,7 @@ def render_readme(entries: list[CheckpointEntry]) -> str:
             "- **Kiểm tra local trước khi push:**",
             "",
             "```bash",
-            "python report/scripts/generate_report_readme.py --check",
+            "python scripts/generate_report.py --check",
             "```",
             "",
         ]
@@ -271,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
         if current != expected:
             print(
                 "[OUT OF SYNC] report/README.md không khớp với dữ liệu trong report/checkpoint/. "
-                "Hãy chạy: python report/scripts/generate_report_readme.py",
+                "Hãy chạy: python scripts/generate_report.py",
                 file=sys.stderr,
             )
             return 1
