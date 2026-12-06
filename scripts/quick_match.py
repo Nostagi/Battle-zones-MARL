@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Chạy nhanh một trận đấu, xuất GIF, thống kê 4 loại reward (CSV) và vẽ biểu đồ 2x2 cho mỗi phe.
+"""Chạy trận đấu nhanh, xuất GIF, thống kê 5 chuỗi reward (env + O/C/L/W) ra CSV và vẽ biểu đồ cho mỗi phe.
 
-Command:
-    python scripts/quick_match.py --setting easy --seed 123 --v1 path/to/model1.pt --v2 path/to/model2.pt
+Ví dụ:
+    python scripts/quick_match.py --setting easy --seed 123 --v1 models/mappo/v1.1/mappo_hard.pt
+    python scripts/quick_match.py --setting easy --seed 123 --v1 models/mappo/v1.1/mappo_hard.pt --v2 models/qmix/v1/qmix_hard.pt
 """
 
 from __future__ import annotations
@@ -25,24 +26,21 @@ import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
 
+from src.common.pfsp_pool import PFSPPool
 from src.common.reward_shaper import (
     PostActionContext,
     PreActionContext,
     RewardShaper,
     RewardShaperConfig,
 )
-from src.common.utils import RandomPolicy, load_policy, stack_obs, team_names
+from src.common.utils import Policy, load_policy, stack_obs, team_names
 
-REWARD_TYPES = ("outcome", "contact", "healing", "crowding")
+REWARD_TYPES = ("env", "outcome", "contact", "healing", "crowding")
+HEURISTIC_KEYWORD = "heuristic"
 
 
-def _model_folder_name(model_path: Path | None) -> str:
-    """Tạo tên thư mục dạng `<tên_model>_<version>` từ đường dẫn file `.pt` (hoặc `random` nếu None).
-
-    Ví dụ: `models/mappo/v1.1/mappo_hard.pt` -> `mappo_hard_v1.1`.
-    """
-    if model_path is None:
-        return "random"
+def _model_folder_name(model_path: Path) -> str:
+    """Tạo tên thư mục dạng `<tên_model>_<version>` từ đường dẫn file `.pt`."""
     stem = model_path.stem
     parent = model_path.parent.name
     if parent and re.match(r"^v\d+", parent, flags=re.IGNORECASE) and not stem.endswith(f"_{parent}"):
@@ -50,8 +48,27 @@ def _model_folder_name(model_path: Path | None) -> str:
     return stem
 
 
+def _resolve_opponents(spec: str, seed: int) -> list[tuple[str, Path, Policy]]:
+    """Phân giải đối số `--v1` / `--v2` thành danh sách `(display_name, relative_folder, Policy)`."""
+    pool = PFSPPool(seed=seed, heuristic_miss_rate=0.0)
+    pool.set_heuristic_miss_rate(0.0)
+    key = spec.strip()
+    if key.lower() == HEURISTIC_KEYWORD:
+        return [(name, Path(HEURISTIC_KEYWORD) / name, pol) for name, pol in pool.heuristics.items()]
+    if key in pool.heuristics:
+        return [(key, Path(HEURISTIC_KEYWORD) / key, pool.heuristics[key])]
+
+    model_path = Path(key)
+    if not model_path.is_file():
+        raise FileNotFoundError(
+            f"Không tìm thấy mô hình '{spec}' và cũng không phải '{HEURISTIC_KEYWORD}' hay tên chiến thuật {list(pool.heuristics)}."
+        )
+    tag = _model_folder_name(model_path)
+    return [(tag, Path(tag), load_policy(str(model_path)))]
+
+
 def _build_reward_shapers() -> tuple[RewardShaper, dict[str, RewardShaper]]:
-    """Khởi tạo shaper nền (chỉ env reward) và 4 shaper cho từng thành phần O / C / L / W."""
+    """Khởi tạo shaper nền (chỉ env reward trần) và 4 shaper cho từng thành phần O / C / L / W."""
     base = RewardShaper(
         RewardShaperConfig(
             outcome_reward=0.0,
@@ -94,7 +111,7 @@ def _build_reward_shapers() -> tuple[RewardShaper, dict[str, RewardShaper]]:
 
 
 def _save_rewards_csv(csv_path: Path, series: dict[str, np.ndarray]) -> None:
-    """Lưu 4 chuỗi phần thưởng theo từng bước thời gian ra file CSV."""
+    """Lưu 5 chuỗi phần thưởng (env + O/C/L/W) theo từng bước thời gian ra file CSV."""
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     n_steps = len(series[REWARD_TYPES[0]])
     with csv_path.open("w", newline="", encoding="utf-8") as f:
@@ -112,45 +129,50 @@ def _save_rewards_plot(
     agent_name: str,
     alive_steps: int,
 ) -> None:
-    """Vẽ lưới biểu đồ 2x2 thể hiện 4 loại reward theo thời gian cho tác tử đại diện."""
+    """Vẽ lưới biểu đồ 2x3 thể hiện reward trần từ env và 4 thành phần O/C/L/W theo thời gian."""
     plot_path.parent.mkdir(parents=True, exist_ok=True)
     steps = np.arange(len(series[REWARD_TYPES[0]]))
     titles = {
+        "env": "Env Raw Reward",
         "outcome": "O — Outcome Reward",
         "contact": "C — Contact Potential (PBRS)",
         "healing": "L — Healing HP Gain",
         "crowding": "W — Crowding Penalty",
     }
     colors = {
+        "env": "#9467bd",
         "outcome": "#1f77b4",
         "contact": "#ff7f0e",
         "healing": "#2ca02c",
         "crowding": "#d62728",
     }
 
-    fig, axes = plt.subplots(2, 2, figsize=(12, 8), sharex=True)
+    fig, axes = plt.subplots(2, 3, figsize=(16, 8), sharex=True)
     fig.suptitle(
         f"{team_label} ({model_name}) — Representative: {agent_name} (alive {alive_steps}/{len(steps)} steps)",
         fontsize=12,
         fontweight="bold",
     )
-    for ax, key in zip(axes.flat, REWARD_TYPES):
+    flat_axes = list(axes.flat)
+    for ax, key in zip(flat_axes, REWARD_TYPES):
         vals = series[key]
         ax.plot(steps, vals, color=colors[key], linewidth=1.2)
         ax.set_title(f"{titles[key]} (sum={float(vals.sum()):.2f}, mean={float(vals.mean()):.4f})")
         ax.set_ylabel("Reward")
         ax.grid(True, alpha=0.3)
 
-    axes[1, 0].set_xlabel("Step")
-    axes[1, 1].set_xlabel("Step")
+    flat_axes[5].set_visible(False)
+    for ax in axes[1, :2]:
+        ax.set_xlabel("Step")
+    axes[0, 2].set_xlabel("Step")
     fig.tight_layout(rect=(0, 0, 1, 0.95))
     fig.savefig(plot_path, dpi=150)
     plt.close(fig)
 
 
 def run_match_and_export(
-    red_policy,
-    blue_policy,
+    red_policy: Policy,
+    blue_policy: Policy,
     setting: str,
     seed: int,
     out_dir: Path,
@@ -160,7 +182,7 @@ def run_match_and_export(
     cell: int = 6,
     duration_ms: int = 60,
 ) -> tuple[dict, dict[str, Path]]:
-    """Chạy 1 trận đấu, lưu GIF, 2 file CSV và 2 file biểu đồ 2x2 cho 2 phe."""
+    """Chạy 1 trận đấu, lưu 5 file (GIF, 2 CSV, 2 biểu đồ) vào thư mục `out_dir`."""
     base_shaper, shapers = _build_reward_shapers()
     env = bz.parallel_env(setting, max_cycles=max_cycles, **base_shaper.env_reward_args)
     obs, _ = env.reset(seed=seed)
@@ -206,6 +228,8 @@ def run_match_and_export(
 
         base_r = base_shaper.compute(pre_red, post_red)
         base_b = base_shaper.compute(pre_blue, post_blue)
+        red_history["env"].append(base_r.detach().cpu().numpy())
+        blue_history["env"].append(base_b.detach().cpu().numpy())
         for key, shaper in shapers.items():
             red_history[key].append((shaper.compute(pre_red, post_red) - base_r).detach().cpu().numpy())
             blue_history[key].append((shaper.compute(pre_blue, post_blue) - base_b).detach().cpu().numpy())
@@ -216,7 +240,6 @@ def run_match_and_export(
     stats = env.get_stats()
     env.close()
 
-    # Chọn 1 tác tử đại diện sống lâu nhất cho mỗi phe
     rep_red_idx = int(np.argmax(alive_steps_red))
     rep_blue_idx = int(np.argmax(alive_steps_blue))
     red_series = {k: np.stack(red_history[k], axis=0)[:, rep_red_idx] for k in REWARD_TYPES}
@@ -267,36 +290,53 @@ def run_match_and_export(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Chạy nhanh trận đấu, xuất GIF, CSV reward và biểu đồ 2x2.")
+    parser = argparse.ArgumentParser(
+        description="Chạy trận đấu nhanh, xuất GIF, CSV 5 loại reward và biểu đồ cho mỗi phe."
+    )
     parser.add_argument("--setting", choices=["easy", "hard"], default="easy", help="Bản đồ (mặc định: easy).")
     parser.add_argument("--seed", type=int, default=123, help="Seed trận đấu (mặc định: 123).")
     parser.add_argument("--max-cycles", type=int, default=500, help="Số bước tối đa của trận (mặc định: 500).")
-    parser.add_argument("--v1", type=Path, default=None, help="Đường dẫn mô hình TorchScript đội đỏ (mặc định: RandomPolicy).")
-    parser.add_argument("--v2", type=Path, default=None, help="Đường dẫn mô hình TorchScript đội xanh (mặc định: RandomPolicy).")
+    parser.add_argument(
+        "--v1",
+        type=str,
+        default=HEURISTIC_KEYWORD,
+        help="Đội đỏ: đường dẫn .pt, tên chiến thuật, hoặc 'heuristic' để đấu toàn bộ tập heuristic (mặc định: heuristic).",
+    )
+    parser.add_argument(
+        "--v2",
+        type=str,
+        default=HEURISTIC_KEYWORD,
+        help="Đội xanh: đường dẫn .pt, tên chiến thuật, hoặc 'heuristic' để đấu toàn bộ tập heuristic (mặc định: heuristic).",
+    )
     parser.add_argument("--out-dir", type=Path, default=Path("outputs/quick_test"), help="Thư mục gốc lưu kết quả.")
     args = parser.parse_args()
 
-    policy1 = load_policy(str(args.v1)) if args.v1 else RandomPolicy(seed=928)
-    policy2 = load_policy(str(args.v2)) if args.v2 else RandomPolicy(seed=929)
+    v1_list = _resolve_opponents(args.v1, seed=args.seed)
+    v2_list = _resolve_opponents(args.v2, seed=args.seed + 1000)
+    match_folder = f"{args.setting}_seed{args.seed}"
 
-    model1_tag = _model_folder_name(args.v1)
-    model2_tag = _model_folder_name(args.v2)
-    match_dir = args.out_dir / model1_tag / model2_tag
-
-    stats, outputs = run_match_and_export(
-        red_policy=policy1,
-        blue_policy=policy2,
-        setting=args.setting,
-        seed=args.seed,
-        out_dir=match_dir,
-        red_name=model1_tag,
-        blue_name=model2_tag,
-        max_cycles=args.max_cycles,
-    )
-    print(f"Thư mục kết quả: {match_dir}")
-    for key, path in outputs.items():
-        print(f"  - {key}: {path}")
-    print(f"Kết quả trận đấu: {stats}")
+    for name1, rel1, pol1 in v1_list:
+        for name2, rel2, pol2 in v2_list:
+            match_dir = args.out_dir / rel1 / rel2 / match_folder
+            stats, outputs = run_match_and_export(
+                red_policy=pol1,
+                blue_policy=pol2,
+                setting=args.setting,
+                seed=args.seed,
+                out_dir=match_dir,
+                red_name=name1,
+                blue_name=name2,
+                max_cycles=args.max_cycles,
+            )
+            kd = stats["red_kills"] / max(1, stats["red_deaths"])
+            print(
+                f"[{name1} vs {name2}] winner={stats['winner']} | "
+                f"K/D={stats['red_kills']}/{stats['red_deaths']} ({kd:.2f}) | "
+                f"frames={stats['frames']} | dir={match_dir}"
+            )
+            if len(v1_list) == 1 and len(v2_list) == 1:
+                for key, path in outputs.items():
+                    print(f"  - {key}: {path}")
 
 
 if __name__ == "__main__":

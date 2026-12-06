@@ -67,12 +67,12 @@ class QToLogits(nn.Module):
 class MaskedQMIXMixer(nn.Module):
     """Mạng trộn QMIX đơn điệu cho N=81 tác tử có mặt nạ sinh tồn."""
 
-    def __init__(self, n_agents: int = 81, mix_dim: int = 16, state_dim: int = 64):
+    def __init__(self, n_agents: int = 81, mix_dim: int = 16, state_dim: int = 64, state_channels: int = 9):
         super().__init__()
         self.n_agents = n_agents
         self.mix_dim = mix_dim
         self.state_cnn = nn.Sequential(
-            nn.Conv2d(7, 24, kernel_size=3, stride=2, padding=1),
+            nn.Conv2d(state_channels, 24, kernel_size=3, stride=2, padding=1),
             nn.SiLU(),
             nn.Conv2d(24, 32, kernel_size=3, stride=2, padding=1),
             nn.SiLU(),

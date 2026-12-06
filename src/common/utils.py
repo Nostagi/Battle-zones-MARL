@@ -86,11 +86,14 @@ def stack_obs(obs_dict, names, live, shape=(13, 13, 7)):
 
 
 def downsample_state(state, pooling_size: int = 3) -> np.ndarray:
-    """Mean pooling (..., H, W, C) -> (..., H//p, W//p, C)."""
+    """Nén Global State (..., H, W, 7) -> (..., H//p, W//p, 9) tuyệt đối không padding (7 mean + 2 max HP)."""
     arr = np.asarray(state, dtype=np.float32)
     H, W, C = arr.shape[-3], arr.shape[-2], arr.shape[-1]
     if H % pooling_size or W % pooling_size:
         raise ValueError(f"H={H}, W={W} không chia hết cho pooling_size={pooling_size}")
     h_out = H // pooling_size
     w_out = W // pooling_size
-    return arr.reshape(*arr.shape[:-3], h_out, pooling_size, w_out, pooling_size, C).mean(axis=(-4, -2))
+    blocks = arr.reshape(*arr.shape[:-3], h_out, pooling_size, w_out, pooling_size, C)
+    mean_pooled = blocks.mean(axis=(-4, -2))
+    hp_max_pooled = blocks[..., (2, 4)].max(axis=(-4, -2))
+    return np.concatenate([mean_pooled, hp_max_pooled], axis=-1)

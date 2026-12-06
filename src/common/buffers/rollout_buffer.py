@@ -115,8 +115,17 @@ class RolloutBuffer(BaseBuffer):
             self.advantages[t] = gae
         self.returns[:t_filled] = self.advantages[:t_filled] + self.values[:t_filled]
 
-    def iter_minibatches(self, minibatch_size: int, target_device: torch.device | None = None):
-        """Sinh minibatch cho PPO/MAPPO (kèm advantage đã chuẩn hóa và return)."""
+    def iter_minibatches(
+        self,
+        minibatch_size: int,
+        target_device: torch.device | None = None,
+        dedup_states: bool = False,
+    ):
+        """Sinh minibatch cho PPO/MAPPO (kèm advantage đã chuẩn hóa và return).
+
+        Khi `dedup_states=True`, chỉ truyền các Global State duy nhất trong minibatch kèm
+        chỉ số ánh xạ `inv_idx` để GlobalEncoder chỉ tính 1 lần mỗi `(t, env)` (giữ nguyên 100% gradient).
+        """
         t_filled = self.step
         if t_filled == 0:
             return
@@ -144,14 +153,26 @@ class RolloutBuffer(BaseBuffer):
             sel = perm[start:start + minibatch_size]
             flat_sel = valid_idx[sel]
             state_sel = torch.div(flat_sel, self.N, rounding_mode="floor")
-            yield (
-                flat_obs[flat_sel].to(dev, non_blocking=non_blocking),
-                flat_state[state_sel].to(dev, non_blocking=non_blocking),
-                flat_act[flat_sel].to(dev, non_blocking=non_blocking),
-                flat_lp[flat_sel].to(dev, non_blocking=non_blocking),
-                norm_adv[sel].to(dev, non_blocking=non_blocking),
-                flat_ret[flat_sel].to(dev, non_blocking=non_blocking),
-            )
+            if dedup_states:
+                uniq_state_sel, inv_idx = torch.unique(state_sel, return_inverse=True)
+                yield (
+                    flat_obs[flat_sel].to(dev, non_blocking=non_blocking),
+                    flat_state[uniq_state_sel].to(dev, non_blocking=non_blocking),
+                    inv_idx.to(dev, non_blocking=non_blocking),
+                    flat_act[flat_sel].to(dev, non_blocking=non_blocking),
+                    flat_lp[flat_sel].to(dev, non_blocking=non_blocking),
+                    norm_adv[sel].to(dev, non_blocking=non_blocking),
+                    flat_ret[flat_sel].to(dev, non_blocking=non_blocking),
+                )
+            else:
+                yield (
+                    flat_obs[flat_sel].to(dev, non_blocking=non_blocking),
+                    flat_state[state_sel].to(dev, non_blocking=non_blocking),
+                    flat_act[flat_sel].to(dev, non_blocking=non_blocking),
+                    flat_lp[flat_sel].to(dev, non_blocking=non_blocking),
+                    norm_adv[sel].to(dev, non_blocking=non_blocking),
+                    flat_ret[flat_sel].to(dev, non_blocking=non_blocking),
+                )
 
     def _resolve_last(self, last_obs, last_state, last_alive) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if last_obs is not None and last_state is not None and last_alive is not None:

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 import torch
 
+from src.algorithms.mappo.net import MAPPONetworkConfig
 from src.common.reward_shaper import RewardShaperConfig
 
 
@@ -17,7 +18,10 @@ class MAPPOConfig:
     num_envs: int = 4                                      # Số môi trường chạy song song
     max_cycles: int = 500                                  # Số bước tối đa mỗi ván đấu
     rollout_len: int = 64                                  # Độ dài mỗi rollout trên từng env
-    state_pooling_size: int = 5                            # Hệ số nén state toàn cục (45 -> 9)
+    state_pooling_size: int = 3                            # Hệ số nén state toàn cục không padding (45 -> 15, 9 kênh)
+
+    # Kiến trúc mạng (V0 modular)
+    net: MAPPONetworkConfig = field(default_factory=MAPPONetworkConfig)
 
     # PPO & GAE
     gamma: float = 0.99                                    # Hệ số chiết khấu phần thưởng

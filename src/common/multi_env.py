@@ -14,15 +14,27 @@ from src.common.reward_shaper import PostActionContext, PreActionContext, Reward
 from src.common.utils import DEVICE, Policy, stack_obs, team_names
 
 
+STATE_DOWNSAMPLED_CHANNELS = 9
+_HP_CHANNEL_INDICES = (2, 4)  # own_hp (kênh 2) và enemy_hp (kênh 4)
+
+
 def downsample_state(state, pooling_size: int = 3) -> np.ndarray:
-    """Mean pooling (..., H, W, C) -> (..., H//p, W//p, C)."""
+    """Nén Global State (..., H, W, 7) -> (..., H//p, W//p, 9) tuyệt đối không padding.
+
+    - 7 kênh đầu: mean pooling trên toàn bộ 7 kênh gốc
+      [obstacle, own_presence, own_hp, enemy_presence, enemy_hp, red_zone, green_zone].
+    - 2 kênh sau: max pooling cho 2 lớp HP [own_hp_max (kênh 2), enemy_hp_max (kênh 4)].
+    """
     arr = np.asarray(state, dtype=np.float32)
     H, W, C = arr.shape[-3], arr.shape[-2], arr.shape[-1]
     if H % pooling_size or W % pooling_size:
         raise ValueError(f"H={H}, W={W} không chia hết cho pooling_size={pooling_size}")
     h_out = H // pooling_size
     w_out = W // pooling_size
-    return arr.reshape(*arr.shape[:-3], h_out, pooling_size, w_out, pooling_size, C).mean(axis=(-4, -2))
+    blocks = arr.reshape(*arr.shape[:-3], h_out, pooling_size, w_out, pooling_size, C)
+    mean_pooled = blocks.mean(axis=(-4, -2))
+    hp_max_pooled = blocks[..., _HP_CHANNEL_INDICES].max(axis=(-4, -2))
+    return np.concatenate([mean_pooled, hp_max_pooled], axis=-1)
 
 
 @dataclass
@@ -32,7 +44,7 @@ class EnvBatch:
     alive_red: torch.Tensor   # float32 (E, N) trên DEVICE
     obs_blue: np.ndarray      # float32 (E, N, 13, 13, 7) trên CPU cho đối thủ
     alive_blue: np.ndarray    # float32 (E, N) trên CPU
-    state: torch.Tensor       # float32 (E, H', W', 7) trên DEVICE (đã downsample)
+    state: torch.Tensor       # float32 (E, H', W', 9) trên DEVICE (đã downsample: 7 mean + 2 max HP)
 
 
 class MultiEnv:
@@ -60,8 +72,8 @@ class MultiEnv:
         assert self.num_agents == 81, f"Expected 81 red agents, got {self.num_agents}"
 
         self.obs_shape = (13, 13, 7)
-        raw_h, raw_w, raw_c = (45, 45, 7)
-        self.state_shape = (raw_h // self.pooling_size, raw_w // self.pooling_size, raw_c)
+        raw_h, raw_w = 45, 45
+        self.state_shape = (raw_h // self.pooling_size, raw_w // self.pooling_size, STATE_DOWNSAMPLED_CHANNELS)
 
         # Trạng thái hiện hành của từng môi trường (cập nhật tuần tự trong vòng for)
         self._obs_envs: list[dict] = [{} for _ in range(self.num_envs)]

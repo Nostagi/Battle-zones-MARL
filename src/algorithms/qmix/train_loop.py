@@ -18,6 +18,9 @@ from src.common.multi_env import MultiEnv
 from src.common.pfsp_pool import PFSPPool
 from src.common.utils import DEVICE, seed_everything
 
+HEURISTIC_MISS_START = 0.90  # Tỉ lệ đánh trượt khởi đầu của Tactical Policy (90% miss / 10% trúng)
+HEURISTIC_MISS_END = 0.0     # Tỉ lệ đánh trượt cuối phase heuristic (0% miss / 100% trúng)
+
 
 def _build_qmix_buffer(envs: MultiEnv, cfg: QMIXConfig) -> BaseBuffer:
     """Khởi tạo buffer theo tùy chọn `cfg.buffer_type` (`rollout`, `replay`, `mixed`)."""
@@ -85,6 +88,7 @@ def train_one_setting(setting: str, seed: int, budget_seconds: float, cfg: QMIXC
     estimate_elapse = 0.0
     last_snap_iter = 0
     warmup_ended = False
+    heuristic_ended = False
     iteration = 0
     env_steps = 0
     history = []
@@ -111,22 +115,35 @@ def train_one_setting(setting: str, seed: int, budget_seconds: float, cfg: QMIXC
                 last_snap_iter = iteration
                 print(f"[QMIX {setting}] Thêm snapshot #{opponent_pool.count} tại it={iteration}")
 
-            # Tính tỉ lệ RandomPolicy: 1.0 trong warmup, giảm tuyến tính về 0 trong `random_decay_mult * warmup_frac`
-            decay_span = cfg.warmup_frac * cfg.random_decay_mult
+            # 3 phase: warm-up -> heuristic (decay random_prob & heuristic_miss) -> phần thời gian còn lại (100% hit, nửa tần suất)
             if not selfplay_enabled:
                 random_prob = 1.0
-            elif decay_span > 0.0:
-                random_prob = max(0.0, 1.0 - (progress - cfg.warmup_frac) / decay_span)
+                heuristic_miss = HEURISTIC_MISS_START
+                heuristic_window = cfg.heuristic_window
+            elif not heuristic_ended:
+                decay_span = cfg.warmup_frac * cfg.random_decay_mult
+                decay_ratio = min(1.0, max(0.0, (progress - cfg.warmup_frac) / decay_span)) if decay_span > 0.0 else 1.0
+                random_prob = max(0.0, 1.0 - decay_ratio)
+                heuristic_miss = HEURISTIC_MISS_START + (HEURISTIC_MISS_END - HEURISTIC_MISS_START) * decay_ratio
+                if random_prob == 0.0:
+                    heuristic_ended = True
+                    heuristic_window = cfg.heuristic_window * 2
+                    print(f"[QMIX {setting}] Kết thúc heuristic tại it={iteration}")
+                else:
+                    heuristic_window = cfg.heuristic_window
             else:
                 random_prob = 0.0
+                heuristic_miss = HEURISTIC_MISS_END
+                heuristic_window = cfg.heuristic_window * 2
 
             # Lấy mẫu đối thủ mới đầu mỗi rollout và lưu (kill, death) lúc bắt đầu tiếp quản
             opponents = opponent_pool.sample_opponents(
                 num_envs,
                 warmup_only=not selfplay_enabled,
                 heuristic_count=cfg.heuristic_count,
-                heuristic_window=cfg.heuristic_window,
+                heuristic_window=heuristic_window,
                 random_prob=random_prob,
+                heuristic_miss=heuristic_miss,
             )
             opp_start_kd = envs.get_kill_deaths()
 

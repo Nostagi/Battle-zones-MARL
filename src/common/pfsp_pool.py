@@ -120,15 +120,40 @@ def _apply_eps_noise(
     return actions.astype(np.int64)
 
 
+def _apply_miss_rate(
+    actions: np.ndarray,
+    obs: np.ndarray,
+    miss_rate: float,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Chuyển một tỉ lệ `miss_rate` các đòn tấn công (`13..20`) sang ô trống xung quanh."""
+    if miss_rate <= 0.0:
+        return actions
+    atk_idx = np.flatnonzero(actions >= 13)
+    if len(atk_idx) == 0:
+        return actions
+    miss_sel = atk_idx[rng.random(len(atk_idx)) < miss_rate]
+    if len(miss_sel) == 0:
+        return actions
+
+    actions = actions.copy()
+    empty_adj = obs[miss_sel][:, _ATT_R, _ATT_C, 3] <= 0.5
+    has_empty = empty_adj.any(axis=1)
+    scores = rng.random((len(miss_sel), 8))
+    actions[miss_sel] = 13 + np.where(has_empty[:, None] & ~empty_adj, -1.0, scores).argmax(axis=1)
+    return actions
+
+
 class ScriptedTacticalPolicy(Policy):
     """Đối thủ heuristic thuần quan sát cục bộ `(N, 13, 13, 7)` tách riêng từng chế độ chiến thuật."""
 
     MODES = ("rush", "kite", "flank", "phalanx", "warden", "bastion", "wasp")
 
-    def __init__(self, mode: str = "rush", eps_noise: float = 0.04, seed: int = 0):
+    def __init__(self, mode: str = "rush", eps_noise: float = 0.04, seed: int = 0, miss_rate: float = 0.0):
         assert mode in self.MODES, f"Mode không hợp lệ: {mode!r}"
         self.mode = mode
         self.eps_noise = 0.0 if mode == "wasp" else float(eps_noise)
+        self.miss_rate = float(min(1.0, max(0.0, miss_rate)))
         self.rng = np.random.default_rng(seed)
         self._act_fn = getattr(self, f"_act_{mode}")
 
@@ -328,27 +353,27 @@ class ScriptedTacticalPolicy(Policy):
         solo_march = 1.5 * _MOV_DX[None, :] - 1.5 * mov_red
         mov_score = np.where(has_other_ally[:, None], to_allies, solo_march)
 
-        # Nhánh thấy green-zone: chỉ tính _box_sum_5x5 một lần trên tổ hợp tuyến tính & chỉ cho tập con `has_green`
+        # Nhánh thấy green-zone: ưu tiên vùng green-zone lớn (thêm thưởng nhẹ nếu có đồng minh) và vây quanh tổ
         if has_green.any():
             g_idx = np.flatnonzero(has_green)
             vg = vis_green[g_idx]
-            combined_g = vg.astype(np.float32) * (1.5 + 3.0 * other_ally[g_idx].astype(np.float32))
+            combined_g = vg.astype(np.float32) * (2.0 + 1.0 * other_ally[g_idx].astype(np.float32))
             hive_density = _box_sum_5x5(combined_g)
             hive_score = np.where(vg, hive_density - 0.15 * _DIST2_CENTER[None, :, :], -1e9)
             hive_flat = hive_score.reshape(len(g_idx), 169).argmax(axis=1)
 
             d2_hive = _D2_MOV_TO_CELL[hive_flat]
             d2_hive_now = _DIST2_FLAT[hive_flat][:, None]
-            keeps_green = (d2_hive <= 30.0) | (d2_hive <= d2_hive_now)
+            keeps_green = (d2_hive <= 13.0) | (d2_hive <= d2_hive_now)
 
             has_vis_g, d2_tgt_g = _nearest_enemy_d2(obs[g_idx])
             coh_g = mov_ally_coh[g_idx]
             mg_g = mov_green[g_idx]
             mr_g = mov_red[g_idx]
 
-            swarm = -d2_tgt_g + 0.40 * coh_g + 1.0 * mg_g - 1.5 * mr_g
+            swarm = -d2_tgt_g - 0.35 * d2_hive + 1.2 * mg_g + 0.15 * coh_g - 1.5 * mr_g
             swarm = np.where(keeps_green, swarm, swarm - 50.0)
-            gather = -d2_hive + 2.0 * mg_g + 0.35 * coh_g - 1.5 * mr_g
+            gather = -np.abs(d2_hive - 4.0) + 2.0 * mg_g + 0.10 * coh_g - 1.5 * mr_g
             mov_score[g_idx] = np.where(has_vis_g[:, None], swarm, gather)
 
         best_mov = _select_move(mov_score, valid_mov)
@@ -371,7 +396,8 @@ class ScriptedTacticalPolicy(Policy):
     def act(self, obs: np.ndarray) -> np.ndarray:
         if len(obs) == 0:
             return np.zeros(0, dtype=np.int64)
-        return self._act_fn(obs)
+        actions = self._act_fn(obs)
+        return _apply_miss_rate(actions, obs, self.miss_rate, self.rng)
 
 
 class PFSPPool:
@@ -379,18 +405,18 @@ class PFSPPool:
     TUYỆT ĐỐI KHÔNG chứa Staff Base Policy; chỉ gồm tập Heuristic Policies tĩnh và các snapshot lịch sử của Actor.
     """
 
-    def __init__(self, seed: int, max_snapshots: int = 8):
+    def __init__(self, seed: int, max_snapshots: int = 8, heuristic_miss_rate: float = 0.0):
         self.rng = np.random.default_rng(seed + 900)
         # Tập đối thủ heuristic tĩnh (không bao giờ bị thay thế bởi snapshot)
         self.heuristics: dict[str, Policy] = {
             "random": RandomPolicy(seed=seed + 901),
-            "rush": ScriptedTacticalPolicy("rush", eps_noise=0.04, seed=seed + 902),
-            "kite": ScriptedTacticalPolicy("kite", eps_noise=0.04, seed=seed + 903),
-            "flank": ScriptedTacticalPolicy("flank", eps_noise=0.06, seed=seed + 904),
-            "phalanx": ScriptedTacticalPolicy("phalanx", eps_noise=0.02, seed=seed + 905),
-            "warden": ScriptedTacticalPolicy("warden", eps_noise=0.02, seed=seed + 906),
-            "bastion": ScriptedTacticalPolicy("bastion", eps_noise=0.02, seed=seed + 907),
-            "wasp": ScriptedTacticalPolicy("wasp", eps_noise=0.0, seed=seed + 908),
+            "rush": ScriptedTacticalPolicy("rush", eps_noise=0.04, seed=seed + 902, miss_rate=heuristic_miss_rate),
+            "kite": ScriptedTacticalPolicy("kite", eps_noise=0.04, seed=seed + 903, miss_rate=heuristic_miss_rate),
+            "flank": ScriptedTacticalPolicy("flank", eps_noise=0.06, seed=seed + 904, miss_rate=heuristic_miss_rate),
+            "phalanx": ScriptedTacticalPolicy("phalanx", eps_noise=0.02, seed=seed + 905, miss_rate=heuristic_miss_rate),
+            "warden": ScriptedTacticalPolicy("warden", eps_noise=0.02, seed=seed + 906, miss_rate=heuristic_miss_rate),
+            "bastion": ScriptedTacticalPolicy("bastion", eps_noise=0.02, seed=seed + 907, miss_rate=heuristic_miss_rate),
+            "wasp": ScriptedTacticalPolicy("wasp", eps_noise=0.0, seed=seed + 908, miss_rate=heuristic_miss_rate),
         }
         self._heuristic_names: list[str] = list(self.heuristics.keys())
         self._tactical_names: list[str] = [k for k in self._heuristic_names if k != "random"]
@@ -400,9 +426,18 @@ class PFSPPool:
         self.performance: dict[int, float] = {}
         self._next_id = 0
 
-        # Hàng đợi phân bổ số lượng heuristic theo cửa sổ (heuristic_count, heuristic_window)
+        # Hàng đợi phân bổ số lượng heuristic theo cửa sổ và tỉ lệ đánh trượt hiện tại
         self._heuristic_schedule: list[int] = []
         self._schedule_sig: tuple[int, int, int] | None = None
+        self.heuristic_miss_rate: float = float(min(1.0, max(0.0, heuristic_miss_rate)))
+
+    def set_heuristic_miss_rate(self, miss_rate: float) -> None:
+        """Cập nhật tỉ lệ đánh trượt cho toàn bộ ScriptedTacticalPolicy trong pool."""
+        rate = float(min(1.0, max(0.0, miss_rate)))
+        self.heuristic_miss_rate = rate
+        for pol in self.heuristics.values():
+            if isinstance(pol, ScriptedTacticalPolicy):
+                pol.miss_rate = rate
 
     @property
     def count(self) -> int:
@@ -429,8 +464,10 @@ class PFSPPool:
         self.snapshots[snap_id] = TorchPolicy(snap_actor, device=DEVICE, deterministic=False)
         self.performance[snap_id] = 0.5
 
-    def sample_heuristic(self, random_prob: float = 0.0) -> tuple[str, Policy]:
+    def sample_heuristic(self, random_prob: float = 0.0, heuristic_miss: float | None = None) -> tuple[str, Policy]:
         """Lấy mẫu một đối thủ từ tập heuristic tĩnh với xác suất riêng `random_prob` cho RandomPolicy."""
+        if heuristic_miss is not None:
+            self.set_heuristic_miss_rate(heuristic_miss)
         p = float(min(1.0, max(0.0, random_prob)))
         if not self._tactical_names or p >= 1.0 or (p > 0.0 and float(self.rng.random()) < p):
             return "random", self.heuristics["random"]
@@ -448,10 +485,15 @@ class PFSPPool:
         opp_id = names[idx]
         return opp_id, self.snapshots[opp_id]
 
-    def sample_opponent(self, warmup_only: bool = False, random_prob: float = 0.0) -> tuple[int | str, Policy]:
+    def sample_opponent(
+        self,
+        warmup_only: bool = False,
+        random_prob: float = 0.0,
+        heuristic_miss: float | None = None,
+    ) -> tuple[int | str, Policy]:
         """Lấy mẫu đơn lẻ 1 đối thủ (heuristic khi warmup/chưa có snapshot, ngược lại self-play)."""
         if warmup_only or self.count == 0:
-            return self.sample_heuristic(random_prob=random_prob)
+            return self.sample_heuristic(random_prob=random_prob, heuristic_miss=heuristic_miss)
         return self.sample_selfplay()
 
     def _next_heuristic_quota(self, num_envs: int, heuristic_count: int, heuristic_window: int) -> int:
@@ -478,8 +520,11 @@ class PFSPPool:
         heuristic_count: int = 1,
         heuristic_window: int = 1,
         random_prob: float = 0.0,
+        heuristic_miss: float | None = None,
     ) -> list[tuple[int | str, Policy]]:
         """Lấy danh sách `num_envs` đối thủ cho 1 iteration: phân bổ heuristic theo cửa sổ, phần còn lại là self-play."""
+        if heuristic_miss is not None:
+            self.set_heuristic_miss_rate(heuristic_miss)
         if warmup_only or self.count == 0:
             return [self.sample_heuristic(random_prob=random_prob) for _ in range(num_envs)]
 
