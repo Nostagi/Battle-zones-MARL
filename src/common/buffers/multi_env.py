@@ -79,6 +79,12 @@ class MultiEnv:
         self.num_envs = len(self.envs)
         self.pooling_size = int(getattr(cfg, "state_pooling_size", 1))
         self.episode_seeds = [seed + env_idx * 10000 for env_idx in range(self.num_envs)]
+        mc_min = getattr(cfg, "max_cycles_min", None)
+        mc_max = getattr(cfg, "max_cycles_max", None)
+        self._max_cycles_range: tuple[int, int] | None = (
+            (int(mc_min), int(mc_max)) if (mc_min is not None and mc_max is not None) else None
+        )
+        self._max_cycles_rng = np.random.default_rng(seed + 777)
 
         self.red_agents = team_names(self.envs[0], "red")
         self.blue_agents = team_names(self.envs[0], "blue")
@@ -133,6 +139,9 @@ class MultiEnv:
     def reset_env(self, idx: int) -> None:
         """Reset một môi trường cụ thể và cập nhật obs/state nội bộ."""
         env = self.envs[idx]
+        if self._max_cycles_range is not None:
+            lo, hi = self._max_cycles_range
+            env.max_cycles = int(self._max_cycles_rng.integers(lo, hi + 1))
         obs_dict, _ = env.reset(seed=self.episode_seeds[idx])
         self.episode_seeds[idx] += 1
         self._obs_envs[idx] = obs_dict

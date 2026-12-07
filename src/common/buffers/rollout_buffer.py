@@ -571,6 +571,7 @@ class DualRolloutBuffer:
         self,
         minibatch_steps: int,
         target_device: torch.device | None = None,
+        adv_clip: float | None = 10.0,
     ):
         """Trộn theo bước `(t, env)` sau khi hoàn tất GAE để giữ nguyên đồng bộ State-Obs-Action-Return."""
         t_filled = self.step
@@ -588,6 +589,8 @@ class DualRolloutBuffer:
         valid_adv = adv[valid]
         norm_adv = torch.zeros_like(adv)
         norm_adv[valid] = (valid_adv - valid_adv.mean()) / (valid_adv.std(unbiased=False) + 1e-8)
+        if adv_clip is not None and float(adv_clip) > 0.0:
+            norm_adv = norm_adv.clamp(-float(adv_clip), float(adv_clip))
 
         total_steps = t_filled * self.E
         obs_flat = self.obs[:t_filled].reshape(total_steps, self.N, *self.obs_shape)

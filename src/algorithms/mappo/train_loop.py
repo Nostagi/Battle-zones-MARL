@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 
+import battle_zones as bz
 import numpy as np
 import torch
 
@@ -13,7 +14,53 @@ from src.algorithms.mappo.trainer import MAPPOTrainer
 from src.common.buffers.multi_env import MultiEnv
 from src.common.buffers.rollout_buffer import DualRolloutBuffer
 from src.common.pfsp_pool import PFSPPool
-from src.common.utils import DEVICE, seed_everything
+from src.common.utils import DEVICE, Policy, TorchPolicy, seed_everything, stack_obs, team_names
+
+
+@torch.no_grad()
+def _run_deterministic_eval(
+    model: MAPPOModel,
+    setting: str,
+    seed: int,
+    n_episodes: int,
+    max_cycles: int,
+    opponent_policy: Policy,
+    deadline: float | None = None,
+) -> dict[str, float]:
+    """Đánh giá định kỳ bằng Actor tất định (`deterministic=True`), không cập nhật buffer."""
+    was_training = model.training
+    eval_policy = TorchPolicy(model.actor, device=DEVICE, deterministic=True)
+    env = bz.parallel_env(setting, max_cycles=max_cycles)
+    red_names = team_names(env, "red")
+    blue_names = team_names(env, "blue")
+    stats_list: list[dict] = []
+    try:
+        for k in range(int(n_episodes)):
+            if deadline is not None and time.monotonic() + 2.0 >= deadline:
+                break
+            obs, _ = env.reset(seed=seed + 50000 + k)
+            while env.agents:
+                live = set(env.agents)
+                xr, mr = stack_obs(obs, red_names, live)
+                xb, mb = stack_obs(obs, blue_names, live)
+                ar = eval_policy.act(xr)
+                ab = opponent_policy.act(xb)
+                actions = {n: int(a) for n, a, m in zip(red_names, ar, mr) if m}
+                actions.update({n: int(a) for n, a, m in zip(blue_names, ab, mb) if m})
+                obs, *_ = env.step(actions)
+            stats_list.append(env.get_stats())
+    finally:
+        env.close()
+        model.train(was_training)
+
+    if not stats_list:
+        return {"eval_win": float("nan"), "eval_kd": float("nan")}
+    kills = sum(s["red_kills"] for s in stats_list)
+    deaths = sum(s["red_deaths"] for s in stats_list)
+    return {
+        "eval_win": float(np.mean([s["winner"] == "red" for s in stats_list])),
+        "eval_kd": float(kills / max(1, deaths)),
+    }
 
 
 def train_one_setting(setting: str, seed: int, budget_seconds: float, cfg: MAPPOConfig = MAPPO_CFG):
@@ -191,6 +238,28 @@ def train_one_setting(setting: str, seed: int, budget_seconds: float, cfg: MAPPO
             # ---------------- PHA 3: CẬP NHẬT PPO ----------------
             metrics = trainer.update(buffer, progress=progress, deadline=deadline)
 
+            # ---------------- PHA 4: ĐÁNH GIÁ TẤT ĐỊNH ĐỊNH KỲ (B7) ----------------
+            eval_win = float("nan")
+            eval_kd = float("nan")
+            if (
+                cfg.eval_every_iters > 0
+                and cfg.eval_episodes > 0
+                and iteration % cfg.eval_every_iters == 0
+                and time.monotonic() + 3.0 < deadline
+            ):
+                eval_opp = opponent_pool.heuristics.get(cfg.eval_opponent, opponent_pool.heuristics["random"])
+                eval_res = _run_deterministic_eval(
+                    model=model,
+                    setting=setting,
+                    seed=seed,
+                    n_episodes=cfg.eval_episodes,
+                    max_cycles=cfg.max_cycles,
+                    opponent_policy=eval_opp,
+                    deadline=deadline,
+                )
+                eval_win = eval_res["eval_win"]
+                eval_kd = eval_res["eval_kd"]
+
             recent = episodes[-10:]
             entry = dict(
                 iter=iteration,
@@ -207,13 +276,20 @@ def train_one_setting(setting: str, seed: int, budget_seconds: float, cfg: MAPPO
                 approx_kl=round(metrics["approx_kl"], 5),
                 clip_fraction=round(metrics["clip_fraction"], 4),
                 grad_norm=round(metrics["grad_norm"], 4),
+                grad_norm_shared=round(metrics["grad_norm_shared"], 4),
+                grad_norm_actor=round(metrics["grad_norm_actor"], 4),
+                grad_norm_critic=round(metrics["grad_norm_critic"], 4),
+                epochs_run=int(metrics["epochs_run"]),
                 self_explained_var=round(metrics["self_explained_var"], 4),
                 team_explained_var=round(metrics["team_explained_var"], 4),
                 move_pct=round(metrics["move_pct"], 2),
                 stay_pct=round(metrics["stay_pct"], 2),
                 attack_pct=round(metrics["attack_pct"], 2),
                 lr=float(metrics["lr"]),
+                shared_lr=float(metrics["shared_lr"]),
                 ent_coef=round(metrics["ent_coef"], 5),
+                eval_win=eval_win,
+                eval_kd=eval_kd,
                 win=float(np.mean([ep["winner"] == "red" for ep in recent])) if recent else float("nan"),
                 kill_pct=float(np.mean([100.0 * ep["red_kills"] / ep["n_blue"] for ep in recent])) if recent else float("nan"),
                 death_pct=float(np.mean([100.0 * ep["red_deaths"] / ep["n_red"] for ep in recent])) if recent else float("nan"),
@@ -224,15 +300,22 @@ def train_one_setting(setting: str, seed: int, budget_seconds: float, cfg: MAPPO
                 ),
             )
             history.append(entry)
-            if iteration % cfg.print_every == 0:
+            if iteration % cfg.print_every == 0 or not np.isnan(eval_win):
+                eval_str = (
+                    f" | eval({cfg.eval_opponent}): win={eval_win * 100:5.1f}% K/D={eval_kd:.2f}"
+                    if not np.isnan(eval_win)
+                    else ""
+                )
                 print(
                     f"[MAPPO {setting}] {entry['minutes']:5.1f}min ({progress * 100:5.1f}%) | "
                     f"it={iteration:4d} | steps={env_steps:7d} | eps={len(episodes):4d} | "
                     f"win={entry['win'] * 100:5.1f}% | kill={entry['kill_pct']:5.1f}% | "
-                    f"death={entry['death_pct']:5.1f}% | K/D={entry['kd']:.2f}\n\t"
+                    f"death={entry['death_pct']:5.1f}% | K/D={entry['kd']:.2f}{eval_str}\n\t"
                     f"loss={entry['loss']:.4f} (actor={entry['actor_loss']:.4f}, "
                     f"v_self={entry['self_critic_loss']:.4f}, v_team={entry['team_critic_loss']:.4f}) | "
-                    f"ent={entry['entropy']:.2f} | lr={entry['lr']:.1e} ent_c={entry['ent_coef']:.4f} kl={entry['approx_kl']:.4f}"
+                    f"ent={entry['entropy']:.2f} | lr={entry['lr']:.1e}/{entry['shared_lr']:.1e} "
+                    f"kl={entry['approx_kl']:.4f} ep={entry['epochs_run']} | "
+                    f"gn(s/a/c)={entry['grad_norm_shared']:.2f}/{entry['grad_norm_actor']:.2f}/{entry['grad_norm_critic']:.2f}"
                 )
 
             now = time.monotonic()

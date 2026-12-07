@@ -8,6 +8,7 @@ import battle_zones as bz
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from src.algorithms.mappo.config import MAPPOConfig
 from src.algorithms.mappo.net import MAPPOModel, move_hwc_to_chw
@@ -79,6 +80,15 @@ def _explained_variance(returns: torch.Tensor, values: torch.Tensor) -> float:
     return float((1.0 - (returns - values).var(unbiased=False) / (var_ret + 1e-8)).item())
 
 
+def _group_grad_norm(params: list[nn.Parameter]) -> float:
+    """Tính L2 norm gradient của một nhóm tham số để chẩn đoán cân bằng `shared / actor / critic`."""
+    grads = [p.grad.detach() for p in params if p.grad is not None]
+    if not grads:
+        return 0.0
+    total_sq = sum(float(g.square().sum().item()) for g in grads)
+    return float(total_sq ** 0.5)
+
+
 class MAPPOTrainer:
     """Quản lý suy luận rollout và tối ưu PPO-Clip với Dual-Value Critic, RunningValueNorm, LR/Ent schedule & VFlip."""
 
@@ -90,6 +100,7 @@ class MAPPOTrainer:
             self.model.optimize_for_training()
 
         self.current_lr = float(cfg.lr_start)
+        self.current_shared_lr = float(cfg.shared_lr)
         self.current_ent = float(cfg.ent_start)
         self.vnorm_self: RunningValueNorm | None = (
             RunningValueNorm(device=self.device) if cfg.use_value_norm else None
@@ -100,26 +111,34 @@ class MAPPOTrainer:
         self._vflip_action = _build_vflip_action_map(self.device)
 
         pg_dict = self.model.parameter_groups()
+        self._param_groups_map = pg_dict
         all_trainable = [p for p in self.model.parameters() if p.requires_grad]
         grouped = pg_dict["shared"] + pg_dict["actor"] + pg_dict["critic"]
         if len(grouped) != len(all_trainable) or len({p.data_ptr() for p in grouped}) != len(all_trainable):
             raise AssertionError("Phát hiện tham số trùng lặp hoặc bỏ sót khi chia nhóm optimizer.")
 
         param_groups: list[dict] = []
-        for group_name in ("shared", "actor", "critic"):
+        self._base_lrs: list[float] = []
+        for group_name, base_lr in (
+            ("shared", float(cfg.shared_lr)),
+            ("actor", float(cfg.lr_start)),
+            ("critic", float(cfg.lr_start)),
+        ):
             if pg_dict[group_name]:
-                param_groups.append({"params": pg_dict[group_name], "lr": self.current_lr})
+                param_groups.append({"params": pg_dict[group_name], "lr": base_lr, "group_name": group_name})
+                self._base_lrs.append(base_lr)
 
         self.optimizer = torch.optim.Adam(param_groups, eps=1e-5)
 
     def _apply_schedule(self, progress: float) -> None:
-        """Giảm tuyến tính LR và entropy trong `schedule_frac` đầu, giữ nguyên phần còn lại."""
+        """Giảm LR theo hệ số tương đối (giữ tỉ lệ shared/actor/critic) và giảm tuyến tính entropy."""
         t = min(1.0, max(0.0, float(progress)) / max(1e-8, float(self.cfg.schedule_frac)))
-        lr = float(self.cfg.lr_start) + (float(self.cfg.lr_end) - float(self.cfg.lr_start)) * t
-        self.current_lr = lr
+        scale = (float(self.cfg.lr_end) / max(1e-12, float(self.cfg.lr_start))) ** t
+        self.current_lr = float(self.cfg.lr_start) * scale
+        self.current_shared_lr = float(self.cfg.shared_lr) * scale
         self.current_ent = float(self.cfg.ent_start) + (float(self.cfg.ent_end) - float(self.cfg.ent_start)) * t
-        for pg in self.optimizer.param_groups:
-            pg["lr"] = lr
+        for base_lr, pg in zip(self._base_lrs, self.optimizer.param_groups):
+            pg["lr"] = base_lr * scale
 
     @torch.no_grad()
     def act_and_value(
@@ -174,7 +193,11 @@ class MAPPOTrainer:
         total_kl = 0.0
         total_clip_frac = 0.0
         total_grad_norm = 0.0
+        total_shared_gn = 0.0
+        total_actor_gn = 0.0
+        total_critic_gn = 0.0
         updates = 0
+        epochs_run = 0
 
         t_filled = buffer.step
         self_ev = team_ev = 0.0
@@ -204,7 +227,14 @@ class MAPPOTrainer:
         for _epoch in range(self.cfg.epochs):
             if deadline is not None and time.monotonic() + 1.0 >= deadline:
                 break
-            for mb in buffer.iter_minibatches(self.cfg.minibatch_steps, target_device=self.device):
+            epoch_kl = 0.0
+            n_mb = 0
+            epochs_run += 1
+            for mb in buffer.iter_minibatches(
+                self.cfg.minibatch_steps,
+                target_device=self.device,
+                adv_clip=self.cfg.adv_clip,
+            ):
                 mb_obs, mb_state, mb_act, mb_act_mask, mb_old_lp, mb_adv, mb_ret_self, mb_ret_team, mb_alive = mb
 
                 if self.cfg.use_vflip_aug and torch.rand(1).item() < 0.5:
@@ -229,8 +259,11 @@ class MAPPOTrainer:
 
                 norm_ret_self = self.vnorm_self.normalize(mb_ret_self) if self.vnorm_self is not None else mb_ret_self
                 norm_ret_team = self.vnorm_team.normalize(mb_ret_team) if self.vnorm_team is not None else mb_ret_team
-                self_vf_loss = _masked_mean((v_self - norm_ret_self).square(), mb_alive)
-                team_vf_loss = (v_team - norm_ret_team).square().mean()
+                self_vf_loss = _masked_mean(
+                    F.smooth_l1_loss(v_self, norm_ret_self, reduction="none"),
+                    mb_alive,
+                )
+                team_vf_loss = F.smooth_l1_loss(v_team, norm_ret_team)
                 ent_loss = _masked_mean(entropy, mb_alive)
 
                 loss = (
@@ -242,6 +275,9 @@ class MAPPOTrainer:
 
                 self.optimizer.zero_grad(set_to_none=True)
                 loss.backward()
+                shared_gn = _group_grad_norm(self._param_groups_map["shared"])
+                actor_gn = _group_grad_norm(self._param_groups_map["actor"])
+                critic_gn = _group_grad_norm(self._param_groups_map["critic"])
                 grad_norm = nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.max_grad_norm)
                 self.optimizer.step()
 
@@ -249,16 +285,26 @@ class MAPPOTrainer:
                     approx_kl = _masked_mean((ratio - 1.0) - log_ratio, mb_alive)
                     clip_frac = _masked_mean(((ratio - 1.0).abs() > self.cfg.clip_eps).float(), mb_alive)
 
+                kl_val = float(approx_kl.item())
                 total_loss += float(loss.item())
                 total_pg += float(pg_loss.item())
                 total_self_vf += float(self_vf_loss.item())
                 total_team_vf += float(team_vf_loss.item())
                 total_vf += float((self.cfg.self_vf_coef * self_vf_loss + self.cfg.team_vf_coef * team_vf_loss).item())
                 total_ent += float(ent_loss.item())
-                total_kl += float(approx_kl.item())
+                total_kl += kl_val
                 total_clip_frac += float(clip_frac.item())
                 total_grad_norm += float(grad_norm.item())
+                total_shared_gn += shared_gn
+                total_actor_gn += actor_gn
+                total_critic_gn += critic_gn
+                epoch_kl += kl_val
+                n_mb += 1
                 updates += 1
+
+            # B1: KL-adaptive early stop cho PPO epoch
+            if self.cfg.target_kl is not None and n_mb > 0 and (epoch_kl / n_mb) > 1.5 * float(self.cfg.target_kl):
+                break
 
         denom = max(1, updates)
         return {
@@ -271,11 +317,16 @@ class MAPPOTrainer:
             "approx_kl": total_kl / denom,
             "clip_fraction": total_clip_frac / denom,
             "grad_norm": total_grad_norm / denom,
+            "grad_norm_shared": total_shared_gn / denom,
+            "grad_norm_actor": total_actor_gn / denom,
+            "grad_norm_critic": total_critic_gn / denom,
+            "epochs_run": epochs_run,
             "self_explained_var": self_ev,
             "team_explained_var": team_ev,
             "move_pct": move_pct,
             "stay_pct": stay_pct,
             "attack_pct": attack_pct,
             "lr": float(self.current_lr),
+            "shared_lr": float(self.current_shared_lr),
             "ent_coef": float(self.current_ent),
         }
