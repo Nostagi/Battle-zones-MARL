@@ -152,20 +152,23 @@ class RewardShaper:
         return -min_dist / self._contact_d_max
 
     @torch.no_grad()
-    def compute(self, pre: PreActionContext, post: PostActionContext) -> torch.Tensor:
-        """Tính R_{i,t} = R^env_{i,t} + alpha_{i,t}(C_{i,t} + L_{i,t} + W_{i,t}) + 1[t=T]*alpha_{i,T}*O_T.
+    def compute_dual(
+        self, pre: PreActionContext, post: PostActionContext
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Tách phần thưởng thành 2 thành phần gốc `(r_self (N,), r_team ())` trên DEVICE.
 
-        Trả về Tensor (N,) float32 trên DEVICE.
+        - `r_self`: phần thưởng cá nhân `R^env_{i,t} + alpha_{i,t}(C_{i,t} + L_{i,t} + W_{i,t})`.
+        - `r_team`: phần thưởng tập thể `1[t=T] * O_T` (0.0 ở các bước chưa kết thúc).
         """
         pre_alive = pre.alive.to(dtype=torch.float32)
-        reward_total = post.raw_rewards * pre_alive
+        r_self = post.raw_rewards * pre_alive
 
         # C: Thế năng tiếp xúc (Contact PBRS)
         if self._contact_potential_reward != 0.0:
             phi_pre = self._contact_phi(pre.obs)
             phi_post = self._contact_phi(post.obs)
             c_rew = self._contact_potential_reward * (self._contact_gamma * phi_post - phi_pre)
-            reward_total = reward_total + pre_alive * c_rew
+            r_self = r_self + pre_alive * c_rew
 
         # L: Thưởng hồi máu theo lượng HP thực tăng khi x_t < theta
         if self._healing_reward != 0.0:
@@ -173,15 +176,16 @@ class RewardShaper:
             post_hp = post.obs[:, CENTER, CENTER, ALLY_HP]
             hp_gain = (post_hp - pre_hp).clamp(min=0.0)
             l_rew = self._healing_reward * hp_gain * (pre_hp < self._healing_hp_threshold).to(dtype=torch.float32)
-            reward_total = reward_total + pre_alive * l_rew
+            r_self = r_self + pre_alive * l_rew
 
         # W: Phạt dồn cụm khi có >= 2 đồng minh ở 4 ô cardinal
         if self._crowding_penalty != 0.0:
             n_adj = (post.obs[:, CARDINAL_Y, CARDINAL_X, ALLY_PRESENCE] > 0.5).sum(dim=1).to(dtype=torch.float32)
             w_pen = self._crowding_penalty * (n_adj - 1.0).clamp(min=0.0) / 3.0
-            reward_total = reward_total + pre_alive * w_pen
+            r_self = r_self + pre_alive * w_pen
 
-        # O: Thưởng kết quả trận ở bước kết thúc T (áp dụng cho mọi agent còn sống đầu bước T)
+        # O: Thưởng kết quả trận ở bước kết thúc T (scalar dùng chung cho toàn đội)
+        r_team = torch.zeros((), dtype=torch.float32, device=DEVICE)
         if post.done and self._outcome_reward != 0.0:
             own_alive = int((post.state[..., ALLY_PRESENCE] > 0.5).sum().item())
             enemy_alive = int((post.state[..., ENEMY_PRESENCE] > 0.5).sum().item())
@@ -196,8 +200,17 @@ class RewardShaper:
                 outcome = self._outcome_reward * self._timeout_outcome_scale * adv
             else:
                 outcome = 0.0
-            reward_total = reward_total + pre_alive * outcome
+            r_team = torch.as_tensor(outcome, dtype=torch.float32, device=DEVICE)
 
-        return reward_total
+        return r_self, r_team
+
+    @torch.no_grad()
+    def compute(self, pre: PreActionContext, post: PostActionContext) -> torch.Tensor:
+        """Tính R_{i,t} = r_self_{i,t} + alpha_{i,t} * r_team_t. Trả về Tensor (N,) float32 trên DEVICE."""
+        r_self, r_team = self.compute_dual(pre, post)
+        if post.done and self._outcome_reward != 0.0:
+            pre_alive = pre.alive.to(dtype=torch.float32)
+            return r_self + pre_alive * r_team
+        return r_self
 
     __call__ = compute

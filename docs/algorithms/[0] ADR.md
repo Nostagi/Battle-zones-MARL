@@ -14,6 +14,8 @@
 | **Chiến lược Đối thủ** | Khởi động vs `Random` (15% thời gian đầu hoặc tới khi `win >= 0.85`), sau đó bật **PFSP Self-Play Pool** (tối đa 12 snapshots). **Không chạm `base_policy_hard.pt`** | Khởi động vs `Random` (20% thời gian đầu hoặc tới khi `win >= 0.80`), sau đó bật **PFSP Self-Play Pool** (tối đa 10 snapshots). **Không chạm `base_policy_hard.pt`** |
 | **Định hình phần thưởng** | `dead=-1.0, atk=-0.02, hit=+0.2, step=0.0` + `15%` team reward + **Zone-HP PBRS** (`c_app=0.04, c_zone=0.08`) + Truncation Bootstrapping | Cùng cấu hình `reward_args` + **Zone-HP PBRS** (`c_app=0.04, c_zone=0.08`) + lưu Replay Buffer nén `float16`/`uint8` (`6000` bước, `batch_size=32`, Polyak $\tau=0.005$) |
 
+> **Cập nhật nhánh MAPPO (`notebooks/Policy-based/mappo.v1.ipynb` — MAPPO Baseline v1.0, xem `ADR-005`):** Nhánh `src/algorithms/mappo/` được thiết kế lại từ đầu theo kiến trúc **Shared Decentralized Actor + Centralized Dual-Value Critic** (`ObsEncoder [B,N,7,13,13]→[B,N,128]` dùng chung, `StateEncoder [B,7,45,45]→[B,128]` dùng AvgPool+MaxPool 3×3 + Residual CNN + GAP, `TeamValueHead(S)` + `IndividualValueHead(S, O_i)`, tách 2 GAE `self`/`team` và kết hợp $\hat{A}_{t,i}=\alpha\hat{A}_{t,i}^{self}+(1-\alpha)\hat{A}_t^{team}$). Lược bỏ toàn bộ thành phần nâng cao (`Transformer`, `2D RoPE`, `Cross-Attention`, `ActionEncoder`, `PopArt`, `Adaptive KL`, `channels_last`, `torch.compile`) để làm mốc baseline sạch trước khi ablation `v1.1–v1.5`.
+
 ---
 
 ## Phần C. Nhật ký Tiến hóa Thiết kế (Append-Only ADR Log)
@@ -49,24 +51,3 @@
 - **Nội dung thay đổi & Lý thuyết áp dụng:** (Đã sửa phần nào trong kiến trúc / reward / PFSP / siêu tham số? Tại sao?)
 - **Kết quả kỳ vọng & Cách kiểm chứng:** (Sẽ đo chỉ số nào ở lần chạy tiếp theo?)
 ```
-
----
-
-### ADR-002 — Triển khai kiến trúc MAPPO V0 dạng module (No-Padding, 9-kênh State, 2D RoPE, Chia sẻ tham số A/C)
-- **Ngày & Người/Agent thực hiện:** 2026-12-07
-- **Tham chiếu thiết kế:** `docs/algorithms/[3.1] MAPPO network upgrade.md` (V0).
-- **Chẩn đoán nguyên nhân hạn chế của bản trước (`src/algorithms/mappo/net.py` baseline):**
-  - Mạng cũ dùng `Flatten() -> Linear(32*9*9, 256)` khiến tổng tham số phình lên `919,750` (trong đó Actor `680,501`, Critic `239,249`, chia sẻ tham số `0%`).
-  - `CentralCritic` dùng `padding=1`, state nén `9x9x7` chỉ mean-pooling (làm loãng tín hiệu HP đơn vị khỏe), không chia sẻ đặc trưng không gian với Actor, và lặp lại tính toán Global CNN 81 lần/bước lúc rollout.
-  - Actor không dùng Structured Action Embedding, không có mặt nạ tầm nhìn cố định và chưa tách module để nâng cấp dần lên V1/V2.
-- **Nội dung thay đổi & Lý thuyết áp dụng:**
-  1. Cập nhật `downsample_state` (`src/common/multi_env.py`, `src/common/utils.py`) sang **9 kênh không padding** (`7` kênh mean + `2` kênh max pooling cho `own_hp` và `enemy_hp`; mặc định MAPPO `state_pooling_size = 3` → `15 × 15 × 9`). Cập nhật tương thích `MaskedQMIXMixer` nhận 9 kênh.
-  2. Tổ chức 6 nhóm thành phần module gọn trong một tệp duy nhất `src/algorithms/mappo/net.py` với đặt tên đầy đủ `Obs`/`State` (hạn chế viết tắt): hình học & `ActionMasker`, `RotaryEmbedding2D`, `NoPaddingResidualBlock`/`SpatialResidualBackbone`/`ObsDirectionalGridPooling`/`RoPE2DAttentionPooling`, `ObsEncoder`/`StateEncoder`, `StructuredActionEmbedding`/`PerActionFusionHead`/`ValueHead`, và `MAPPONetworkConfig`/`MAPPO`.
-  3. Toàn bộ Conv và Pooling tuân thủ tuyệt đối `padding=0` (`NoPaddingResidualBlock` dùng skip cắt viền tâm `1:-1`: `Obs` `13×13 → 9×9`, sau đó `ObsDirectionalGridPooling` `Conv3×3, stride=3, pad=0` trả về ma trận `3×3` gồm 8 hướng + 1 tâm `(1, 1)`; `State` `15×15 → 11×11`).
-  4. Dùng `RotaryEmbedding2D` (2D Axial RoPE thuần số thực) trong `RoPE2DAttentionPooling` (sẵn sàng tái sử dụng cho V1 Transformer và V2 Cross-Attention).
-  5. Chia sẻ tham số tối đa giữa Actor và Critic: `SpatialResidualBackbone` dùng chung cho cả `ObsEncoder` và `StateEncoder`; `ObsEncoder` dùng chung 100% giữa Actor và Critic (tính 1 lần trong `MAPPO.forward`), đồng thời bảo toàn 100% xuất TorchScript phi tập trung (`obs (N,13,13,7) → logits (N,21)` với `ActionMasker` hữu hạn `-1e8`).
-  6. Bổ sung tái sử dụng State embedding (`dedup_states=True` trong `RolloutBuffer.iter_minibatches` và truyền `(E, H, W, 9)` khi rollout) kèm log `approx_kl` và `clip_fraction` trong `MAPPOTrainer`.
-- **Kết quả đo kiểm trước/sau (RTX 3070 Ti, `B=2048`):**
-  - Tổng tham số: `919,750 → 95,106` (giảm **89.7%**, chia sẻ `48,640` tham số giữa A & C = `77.9%` Actor / `59.8%` Critic).
-  - Thời gian Backward 1 minibatch: Baseline `5.984 ms` → V0 `16.787 ms` (khi bật `dedup_states=True`, nhanh hơn 2.59× so với `43.522 ms` khi chạy thô); rollout forward `B=324, E=4` đạt `1.570 ms`; smoke train đạt ~`91 env-steps/s`.
-  - Đã kiểm định tự động: 7/7 lớp `Conv2d` có `padding=(0, 0)`, `ObsDirectionalGridPooling` ra đúng `(B, 32, 3, 3)` cho `0/1/2` residual blocks, 2D RoPE invariance (`2.53e-7`), `ActionMasker` (`-1e8`), TorchScript CPU dynamic batch `(1, 2, 17, 81, 324)`, tương thích QMIX và smoke train `easy`.

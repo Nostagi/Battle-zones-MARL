@@ -464,6 +464,54 @@ class PFSPPool:
         self.snapshots[snap_id] = TorchPolicy(snap_actor, device=DEVICE, deterministic=False)
         self.performance[snap_id] = 0.5
 
+    @staticmethod
+    def compute_heuristic_miss_rate(
+        progress: float,
+        warmup_frac: float,
+        full_hit_frac: float = 0.80,
+    ) -> float:
+        """Tính tỉ lệ đánh trượt của Heuristic Policy theo thời gian:
+        - `progress <= warmup_frac`: `1.0` (0% chủ ý đánh trúng).
+        - `warmup_frac < progress < full_hit_frac`: giảm tuyến tính từ `1.0 -> 0.0` (tăng tỉ lệ đánh trúng 0% -> 100%).
+        - `progress >= full_hit_frac`: giữ cố định `0.0` (100% đánh trúng, không bao giờ trượt).
+        """
+        p = float(progress)
+        w = float(warmup_frac)
+        f = float(full_hit_frac)
+        if p <= w:
+            return 1.0
+        if p >= f or f <= w:
+            return 0.0
+        ratio = (p - w) / (f - w)
+        return float(max(0.0, min(1.0, 1.0 - ratio)))
+
+    def sample_tactical_heuristic(self, heuristic_miss: float | None = None) -> tuple[str, Policy]:
+        """Lấy mẫu ngẫu nhiên một đối thủ Tactical Heuristic (TUYỆT ĐỐI không lấy `random`)."""
+        if heuristic_miss is not None:
+            self.set_heuristic_miss_rate(heuristic_miss)
+        idx = int(self.rng.integers(0, len(self._tactical_names)))
+        name = self._tactical_names[idx]
+        return name, self.heuristics[name]
+
+    def sample_episode_opponent(
+        self,
+        warmup_only: bool = False,
+        heuristic_prob: float = 0.25,
+        heuristic_miss: float | None = None,
+    ) -> tuple[int | str, Policy]:
+        """Lấy mẫu 1 đối thủ cho episode mới:
+        - Trong warmup (`warmup_only=True`): chỉ dùng `RandomPolicy`.
+        - Sau warmup (`warmup_only=False`): KHÔNG BAO GIỜ dùng `RandomPolicy`;
+          trộn đều Tactical Heuristic (theo `heuristic_prob`) và PFSP Self-Play snapshots.
+        """
+        if warmup_only:
+            return "random", self.heuristics["random"]
+        if heuristic_miss is not None:
+            self.set_heuristic_miss_rate(heuristic_miss)
+        if self.count == 0 or float(self.rng.random()) < float(min(1.0, max(0.0, heuristic_prob))):
+            return self.sample_tactical_heuristic()
+        return self.sample_selfplay()
+
     def sample_heuristic(self, random_prob: float = 0.0, heuristic_miss: float | None = None) -> tuple[str, Policy]:
         """Lấy mẫu một đối thủ từ tập heuristic tĩnh với xác suất riêng `random_prob` cho RandomPolicy."""
         if heuristic_miss is not None:

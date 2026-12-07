@@ -14,7 +14,7 @@ from src.common.buffers.base import BaseBuffer
 from src.common.buffers.mixed_buffer import MixedBuffer
 from src.common.buffers.replay_buffer import ReplayBuffer
 from src.common.buffers.rollout_buffer import RolloutBuffer
-from src.common.multi_env import MultiEnv
+from src.common.buffers.multi_env import MultiEnv
 from src.common.pfsp_pool import PFSPPool
 from src.common.utils import DEVICE, seed_everything
 
