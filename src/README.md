@@ -17,11 +17,11 @@ Thứ tự định nghĩa trong notebook (bắt buộc giữ vì các cell chạ
 |---|---|---|
 | `algorithms/mappo/net.py` | `## 5` (cell 11) | `ALG_NAME`, `ALG_FAMILY`, `MAPPOActor`, `CentralCritic`, `MAPPO`, `save_policy` |
 | `common/reward_shaper.py` *(chỉ `RewardShaperConfig`)* + `algorithms/mappo/config.py` | `6.A` (cell 14) | `RewardShaperConfig`, `MAPPOConfig`, `MAPPO_CFG` |
-| `common/pfsp_pool.py` | `6.B` (cell 16) | `PFSPPool` |
-| `common/buffers/rollout_buffer.py` | `6.C` (cell 18) | `RolloutBuffer` |
+| `common/pfsp_pool.py` | `6.B` (cell 16) | `ScriptedTacticalPolicy`, `PFSPPool` |
+| `common/buffers/base.py` + `rollout_buffer.py` *(+ `replay_buffer.py`, `mixed_buffer.py` cho QMIX)* | `6.C` (cell 18) | `BaseBuffer`, `RolloutBuffer`, `ReplayBuffer`, `MixedBuffer` |
 | `algorithms/mappo/trainer.py` | `6.D` (cell 20) | `MAPPOTrainer` |
 | `common/reward_shaper.py` *(trừ `RewardShaperConfig`)* | `6.E` (cell 22) | `PreActionContext`, `PostActionContext`, `RewardShaper` |
-| `common/multi_env.py` | `6.F` (cell 24) | `_stack_obs_into`, `downsample_state`, `EnvBatch`, `_SingleEnvRunner`, `_env_worker_loop`, `MultiEnv` |
+| `common/multi_env.py` | `6.F` (cell 24) | `downsample_state`, `EnvBatch`, `MultiEnv` |
 | `algorithms/mappo/train_loop.py` | `6.G` (cell 26) | `train_one_setting` |
 
 Sơ đồ tương tác
@@ -37,8 +37,7 @@ flowchart LR
     TL["Training Loop"]
 
     RS --> ME
-    PF["PFSPPool"] --> ME
-    PF --> TL
+    PF["PFSPPool"] --> TL
 
     NET --> TR
     NET --> TL
