@@ -7,7 +7,9 @@
 | Hạng | Thuật toán | Họ | Version mới nhất | `hard_to_hard` (vs Base) | `easy_to_hard` (vs Base) | `easy_to_easy` (vs Base) | Train (phút) | Tài nguyên |
 | :---: | :--- | :--- | :--- | :--- | :--- | :--- | ---: | :--- |
 | 1 | **MAPPO** | `policy-based` | [`v1_noone`](./checkpoint/mappo/v1_noone/) | **100.0%** (K/D 1.51) | **76.0%** (K/D 1.11) | **85.0%** (K/D 1.13) | 55.0 | [JSON](./checkpoint/mappo/v1_noone/mappo_results_A.json) · [Curves](./checkpoint/mappo/v1_noone/mappo_training_curves.png) · [Log](./checkpoint/mappo/v1_noone/run_log.md) |
-| 2 | **QMIX** | `value-based` | [`v1`](./checkpoint/qmix/v1/) | **64.0%** (K/D 1.11) | **30.0%** (K/D 0.93) | **50.0%** (K/D 1.02) | 55.1 | [JSON](./checkpoint/qmix/v1/qmix_results_A.json) · [Curves](./checkpoint/qmix/v1/qmix_training_curves.png) · [Log](./checkpoint/qmix/v1/run_log.md) |
+| 2 | **PQN_QMIX** | `value-based` | [`v1`](./checkpoint/pqn_qmix/v1/) | **96.0%** (K/D 1.33) | **80.0%** (K/D 1.15) | **90.0%** (K/D 1.22) | 55.1 | [JSON](./checkpoint/pqn_qmix/v1/pqn_qmix_results_A.json) · [Curves](./checkpoint/pqn_qmix/v1/pqn_qmix_training_curves.png) · [Log](./checkpoint/pqn_qmix/v1/run_log.md) |
+| 3 | **OW_QMIX** | `value-based` | [`v8`](./checkpoint/qmix/v8/) | **70.0%** (K/D 1.16) | **68.0%** (K/D 1.19) | **70.0%** (K/D 1.11) | 55.2 | [JSON](./checkpoint/qmix/v8/ow_qmix_results_A.json) · [Curves](./checkpoint/qmix/v8/ow_qmix_training_curves.png) · [Log](./checkpoint/qmix/v8/run_log.md) |
+| 4 | **QPLEX** | `value-based` | [`v4`](./checkpoint/qplex/v4/) | **8.0%** (K/D 0.68) | **72.0%** (K/D 1.40) | **35.0%** (K/D 0.93) | 55.1 | [JSON](./checkpoint/qplex/v4/qplex_results_A.json) · [Curves](./checkpoint/qplex/v4/qplex_training_curves.png) · [Log](./checkpoint/qplex/v4/run_log.md) |
 
 ## Quy tắc Xếp hạng & Kiểm định
 

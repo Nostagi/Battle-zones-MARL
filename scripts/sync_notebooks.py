@@ -45,6 +45,93 @@ NOTEBOOK_CONFIGS: list[dict[str, Any]] = [
             {"section": "## 6.", "header": "### G.", "sources": "src/algorithms/mappo/train_loop.py"},
         ],
     },
+    {
+        "notebook": "notebooks/Value-based/qmix.v8.ipynb",
+        "modules": [
+            {"section": "## 5.", "header": "## 5.", "sources": "src/algorithms/qmix/net.py"},
+            {"section": "## 6.", "header": "### A.", "sources": "src/algorithms/qmix/config.py"},
+            {"section": "## 6.", "header": "### B.", "sources": "src/common/buffers/replay_buffer.py"},
+            {
+                "section": "## 6.",
+                "header": "### C.",
+                "sources": [
+                    {
+                        "path": "src/algorithms/qmix/train_loop.py",
+                        "exclude_defs": ["_pick_ema_or_online", "train_one_setting"],
+                    }
+                ],
+            },
+            {"section": "## 6.", "header": "### D.", "sources": "src/algorithms/qmix/trainer.py"},
+            {
+                "section": "## 6.",
+                "header": "### E.",
+                "sources": [
+                    {
+                        "path": "src/algorithms/qmix/train_loop.py",
+                        "include_defs": ["_pick_ema_or_online", "train_one_setting"],
+                    }
+                ],
+            },
+        ],
+    },
+    {
+        "notebook": "notebooks/Value-based/pqn_qmix.v1.ipynb",
+        "modules": [
+            {"section": "## 5.", "header": "## 5.", "sources": "src/algorithms/pqn_qmix/net.py"},
+            {"section": "## 6.", "header": "### A.", "sources": "src/algorithms/pqn_qmix/config.py"},
+            {"section": "## 6.", "header": "### B.", "sources": "src/algorithms/pqn_qmix/rollout.py"},
+            {
+                "section": "## 6.",
+                "header": "### C.",
+                "sources": [
+                    {
+                        "path": "src/algorithms/pqn_qmix/train_loop.py",
+                        "exclude_defs": ["_pick_ema_or_online", "train_one_setting"],
+                    }
+                ],
+            },
+            {"section": "## 6.", "header": "### D.", "sources": "src/algorithms/pqn_qmix/trainer.py"},
+            {
+                "section": "## 6.",
+                "header": "### E.",
+                "sources": [
+                    {
+                        "path": "src/algorithms/pqn_qmix/train_loop.py",
+                        "include_defs": ["_pick_ema_or_online", "train_one_setting"],
+                    }
+                ],
+            },
+        ],
+    },
+    {
+        "notebook": "notebooks/Value-based/qplex.v4.ipynb",
+        "modules": [
+            {"section": "## 5.", "header": "## 5.", "sources": "src/algorithms/qplex/net.py"},
+            {"section": "## 6.", "header": "### A.", "sources": "src/algorithms/qplex/config.py"},
+            {"section": "## 6.", "header": "### B.", "sources": "src/common/buffers/replay_buffer.py"},
+            {
+                "section": "## 6.",
+                "header": "### C.",
+                "sources": [
+                    {
+                        "path": "src/algorithms/qplex/train_loop.py",
+                        "exclude_defs": ["_select_league_champion", "train_one_setting"],
+                    }
+                ],
+            },
+            {"section": "## 6.", "header": "### D.", "sources": "src/algorithms/qplex/trainer.py"},
+            {
+                "section": "## 6.",
+                "header": "### E.",
+                "sources": [
+                    {
+                        "path": "src/algorithms/qplex/train_loop.py",
+                        "include_defs": ["_select_league_champion", "train_one_setting"],
+                    }
+                ],
+            },
+        ],
+    },
 ]
 
 # Các ký hiệu & import đã có sẵn từ ## 1 -> ## 4 của khung notebook chuẩn.

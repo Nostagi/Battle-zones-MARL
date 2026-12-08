@@ -1,0 +1,225 @@
+{
+  "algorithm": "qplex",
+  "family": "value-based",
+  "spec_version": "qplex.v2-QPLEX",
+  "smoke_test": false,
+  "device": "Tesla T4",
+  "training_seconds": 3273.93,
+  "easy_seconds": 1075.25,
+  "hard_seconds": 2198.68,
+  "train_seeds": {
+    "easy": 123,
+    "hard": 456
+  },
+  "eval_seed": 20261216,
+  "training_opponent_mode": "zero_baseline_auto_curriculum_pfsp_hof",
+  "pfsp_summary": {
+    "easy": {
+      "pfsp_size": 10,
+      "hof_size": 2,
+      "total_snaps_added": 14,
+      "win_vs_rand": 0.998,
+      "sparring_win": {
+        "rush": 0.35,
+        "phalanx": 0.448,
+        "kite": 0.661
+      },
+      "pfsp_win_ema": [
+        0.641,
+        0.574,
+        0.436,
+        0.307,
+        0.411,
+        0.539,
+        0.489,
+        0.307,
+        0.5,
+        0.575
+      ]
+    },
+    "hard": {
+      "pfsp_size": 10,
+      "hof_size": 3,
+      "total_snaps_added": 28,
+      "win_vs_rand": 1.0,
+      "sparring_win": {
+        "rush": 0.735,
+        "phalanx": 0.531,
+        "kite": 0.796
+      },
+      "pfsp_win_ema": [
+        0.7,
+        0.179,
+        0.315,
+        0.47,
+        0.299,
+        0.361,
+        0.215,
+        0.361,
+        0.5,
+        0.5
+      ]
+    }
+  },
+  "settings": [
+    "easy",
+    "hard"
+  ],
+  "rows": [
+    {
+      "experiment": "easy_to_easy",
+      "setting": "easy",
+      "opponent": "random",
+      "episodes": 20,
+      "eval_seed": 20261216,
+      "status": "evaluated",
+      "metrics": {
+        "setting": "easy",
+        "episodes": 20,
+        "win": 1.0,
+        "draw": 0.0,
+        "loss": 0.0,
+        "kill_pct": 100.0,
+        "death_pct": 0.0,
+        "kd_ratio": 1620.0,
+        "mean_len": 45.2
+      }
+    },
+    {
+      "experiment": "easy_to_easy",
+      "setting": "easy",
+      "opponent": "base_policy",
+      "episodes": 20,
+      "eval_seed": 20261216,
+      "status": "evaluated",
+      "metrics": {
+        "setting": "easy",
+        "episodes": 20,
+        "win": 0.0,
+        "draw": 0.0,
+        "loss": 1.0,
+        "kill_pct": 49.382716049382715,
+        "death_pct": 99.87654320987654,
+        "kd_ratio": 0.49443757725587145,
+        "mean_len": 138.15
+      }
+    },
+    {
+      "experiment": "hard_to_hard",
+      "setting": "hard",
+      "opponent": "random",
+      "episodes": 50,
+      "eval_seed": 20261216,
+      "status": "evaluated",
+      "metrics": {
+        "setting": "hard",
+        "episodes": 50,
+        "win": 1.0,
+        "draw": 0.0,
+        "loss": 0.0,
+        "kill_pct": 99.9753086419753,
+        "death_pct": 0.0,
+        "kd_ratio": 4049.0,
+        "mean_len": 64.4
+      }
+    },
+    {
+      "experiment": "hard_to_hard",
+      "setting": "hard",
+      "opponent": "base_policy",
+      "episodes": 50,
+      "eval_seed": 20261216,
+      "status": "evaluated",
+      "metrics": {
+        "setting": "hard",
+        "episodes": 50,
+        "win": 0.22,
+        "draw": 0.0,
+        "loss": 0.78,
+        "kill_pct": 66.69135802469135,
+        "death_pct": 91.87654320987654,
+        "kd_ratio": 0.7258801397473797,
+        "mean_len": 470.02
+      }
+    },
+    {
+      "experiment": "easy_to_hard",
+      "setting": "hard",
+      "opponent": "random",
+      "episodes": 50,
+      "eval_seed": 20261216,
+      "status": "evaluated",
+      "metrics": {
+        "setting": "hard",
+        "episodes": 50,
+        "win": 1.0,
+        "draw": 0.0,
+        "loss": 0.0,
+        "kill_pct": 100.0,
+        "death_pct": 0.0,
+        "kd_ratio": 4050.0,
+        "mean_len": 48.3
+      }
+    },
+    {
+      "experiment": "easy_to_hard",
+      "setting": "hard",
+      "opponent": "base_policy",
+      "episodes": 50,
+      "eval_seed": 20261216,
+      "status": "evaluated",
+      "metrics": {
+        "setting": "hard",
+        "episodes": 50,
+        "win": 0.12,
+        "draw": 0.0,
+        "loss": 0.88,
+        "kill_pct": 58.148148148148145,
+        "death_pct": 94.04938271604938,
+        "kd_ratio": 0.6182725124704647,
+        "mean_len": 245.76
+      }
+    }
+  ],
+  "train_tail": {
+    "easy_last": {
+      "iter": 5931,
+      "env_steps": 24000,
+      "minutes": 16.669,
+      "episodes": 147,
+      "epsilon": 0.04,
+      "snapshots": 10,
+      "hof": 2,
+      "updates": 5931,
+      "loss": 0.004,
+      "qplex_loss": 0.0004,
+      "ind_loss": 0.0208,
+      "win": 0.7,
+      "death_pct": 44.44444444444444
+    },
+    "hard_last": {
+      "iter": 12930,
+      "env_steps": 52000,
+      "minutes": 36.011,
+      "episodes": 309,
+      "epsilon": 0.04,
+      "snapshots": 10,
+      "hof": 3,
+      "updates": 12930,
+      "loss": 0.0012,
+      "qplex_loss": 0.0002,
+      "ind_loss": 0.0066,
+      "win": 0.7,
+      "death_pct": 44.938271604938265
+    }
+  },
+  "tactical_behavior_hard": {
+    "wounded_steps": 3214,
+    "wounded_on_green_pct": 5.63,
+    "wounded_on_red_pct": 7.03,
+    "healthy_steps": 34341,
+    "healthy_on_green_pct": 17.57,
+    "healthy_on_red_pct": 6.54,
+    "valid_attack_precision_pct": 100.0
+  }
+}
