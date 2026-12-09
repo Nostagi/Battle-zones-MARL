@@ -11,7 +11,7 @@ import torch
 from src.algorithms.mappo.config import MAPPOConfig, MAPPO_CFG
 from src.algorithms.mappo.net import MAPPOModel
 from src.algorithms.mappo.trainer import MAPPOTrainer
-from src.common.buffers.multi_env import MultiEnv
+from common.multi_env import MultiEnv
 from src.common.buffers.rollout_buffer import DualRolloutBuffer
 from src.common.pfsp_pool import PFSPPool
 from src.common.utils import DEVICE, Policy, TorchPolicy, seed_everything, stack_obs, team_names

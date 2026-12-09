@@ -18,11 +18,11 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # ==============================================================================
-# CẤU HÌNH ĐỒNG BỘ NOTEBOOK (thêm dict mới vào danh sách này cho QMIX, VDN, ...)
+# CẤU HÌNH ĐỒNG BỘ NOTEBOOK (thêm dict vào danh sách này cho QMIX, VDN, ...)
 # ==============================================================================
 NOTEBOOK_CONFIGS: list[dict[str, Any]] = [
     {
-        "notebook": "notebooks/Policy-based/mappo.v1.ipynb",
+        "notebook": "notebooks/Policy-based/mappo.ipynb",
         "modules": [
             {"section": "## 5.", "header": "## 5.", "sources": "src/algorithms/mappo/net.py"},
             {
@@ -41,12 +41,12 @@ NOTEBOOK_CONFIGS: list[dict[str, Any]] = [
                 "header": "### E.",
                 "sources": [{"path": "src/common/reward_shaper.py", "exclude_defs": ["RewardShaperConfig"]}],
             },
-            {"section": "## 6.", "header": "### F.", "sources": "src/common/buffers/multi_env.py"},
+            {"section": "## 6.", "header": "### F.", "sources": "src/common/multi_env.py"},
             {"section": "## 6.", "header": "### G.", "sources": "src/algorithms/mappo/train_loop.py"},
         ],
     },
     {
-        "notebook": "notebooks/Value-based/qmix.v8.ipynb",
+        "notebook": "notebooks/Value-based/qmix/qmix.v8.ipynb",
         "modules": [
             {"section": "## 5.", "header": "## 5.", "sources": "src/algorithms/qmix/net.py"},
             {"section": "## 6.", "header": "### A.", "sources": "src/algorithms/qmix/config.py"},
@@ -84,7 +84,7 @@ NOTEBOOK_CONFIGS: list[dict[str, Any]] = [
         ],
     },
     {
-        "notebook": "notebooks/Value-based/qplex.v4.ipynb",
+        "notebook": "notebooks/Value-based/qplex/qplex.v4.ipynb",
         "modules": [
             {"section": "## 5.", "header": "## 5.", "sources": "src/algorithms/qplex/net.py"},
             {"section": "## 6.", "header": "### A.", "sources": "src/algorithms/qplex/config.py"},
@@ -134,6 +134,16 @@ DEFAULT_PREEXISTING_SYMBOLS: set[str] = {
     "team_names",
     "stack_obs",
 }
+
+
+INTERNAL_MODULE_ROOTS: tuple[str, ...] = ("src", "common", "algorithms")
+
+
+def _is_internal_module(module_name: str | None) -> bool:
+    """Kiểm tra module có thuộc mã nguồn nội bộ (`src/`, `common/`, `algorithms/`) không."""
+    if not module_name:
+        return False
+    return module_name.split(".", 1)[0] in INTERNAL_MODULE_ROOTS
 
 
 def _normalize_sources(raw_sources: str | dict[str, Any] | list[str | dict[str, Any]]) -> list[dict[str, Any]]:
@@ -191,15 +201,13 @@ def _extract_part(part: dict[str, Any], available_imports: set[str]) -> tuple[li
             continue
 
         if isinstance(stmt, ast.ImportFrom):
-            if stmt.module == "__future__":
-                continue
-            if stmt.module and (stmt.module == "src" or stmt.module.startswith("src.")):
+            if stmt.module == "__future__" or _is_internal_module(stmt.module):
                 continue
             import_nodes.append(stmt)
             continue
 
         if isinstance(stmt, ast.Import):
-            if all(a.name == "src" or a.name.startswith("src.") for a in stmt.names):
+            if all(_is_internal_module(a.name) for a in stmt.names):
                 continue
             import_nodes.append(stmt)
             continue
@@ -222,7 +230,7 @@ def _extract_part(part: dict[str, Any], available_imports: set[str]) -> tuple[li
         if isinstance(imp, ast.Import):
             kept_aliases: list[ast.alias] = []
             for alias in imp.names:
-                if alias.name == "src" or alias.name.startswith("src."):
+                if _is_internal_module(alias.name):
                     continue
                 bound = alias.asname or alias.name.split(".")[0]
                 if bound in available_imports:
