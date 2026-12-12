@@ -19,11 +19,15 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import battle_zones as bz
+from battle_zones.env import ATTACK_OFFSETS as BZ_ATTACK_OFFSETS
+from battle_zones.env import MOVE_OFFSETS as BZ_MOVE_OFFSETS
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.patches import Patch
 import numpy as np
+import torch
 from PIL import Image
 
 from src.common.pfsp_pool import PFSPPool
@@ -33,10 +37,176 @@ from src.common.reward_shaper import (
     RewardShaper,
     RewardShaperConfig,
 )
-from src.common.utils import Policy, load_policy, stack_obs, team_names
+from src.common.utils import Policy, TorchPolicy, load_policy, stack_obs, team_names
 
 REWARD_TYPES = ("env", "outcome", "contact", "healing", "crowding")
 HEURISTIC_KEYWORD = "heuristic"
+
+BZ_N_MOVE = len(BZ_MOVE_OFFSETS)
+BZ_MOV_R = np.array([6 + dy for _dx, dy in BZ_MOVE_OFFSETS], dtype=np.int64)
+BZ_MOV_C = np.array([6 + dx for dx, _dy in BZ_MOVE_OFFSETS], dtype=np.int64)
+BZ_ATT_R = np.array([6 + dy for _dx, dy in BZ_ATTACK_OFFSETS], dtype=np.int64)
+BZ_ATT_C = np.array([6 + dx for dx, _dy in BZ_ATTACK_OFFSETS], dtype=np.int64)
+
+
+def _compute_valid_action_mask(obs: np.ndarray) -> np.ndarray:
+    """Tính mặt nạ hành động hợp lệ `(N, 21)` từ quan sát `(N, 13, 13, 7)` theo luật C++."""
+    num_agents = len(obs)
+    valid = np.zeros((num_agents, bz.N_ACTIONS), dtype=bool)
+    if num_agents == 0:
+        return valid
+    mov_cells = obs[:, BZ_MOV_R, BZ_MOV_C, :]
+    valid[:, :BZ_N_MOVE] = (mov_cells[..., 0] + mov_cells[..., 1] + mov_cells[..., 3]) < 0.5
+    valid[:, 6] = True
+    valid[:, BZ_N_MOVE:] = obs[:, BZ_ATT_R, BZ_ATT_C, 3] > 0.5
+    return valid
+
+
+def _init_action_stats() -> dict[str, float | int]:
+    return {
+        "total_decisions": 0,
+        "chosen_move_valid": 0,
+        "chosen_move_invalid": 0,
+        "chosen_attack_valid": 0,
+        "chosen_attack_invalid": 0,
+        "prob_move_invalid_sum": 0.0,
+        "prob_attack_invalid_sum": 0.0,
+    }
+
+
+@torch.no_grad()
+def _accumulate_action_stats(
+    stats: dict[str, float | int],
+    policy: Policy,
+    obs_all: np.ndarray,
+    alive_mask: np.ndarray,
+    actions_all: np.ndarray,
+) -> None:
+    """Cộng dồn số lượng Move/Attack hợp lệ/không hợp lệ và Prob Mass không hợp lệ (nếu là TorchPolicy)."""
+    alive_idx = alive_mask > 0.5
+    if not np.any(alive_idx):
+        return
+    obs_alive = obs_all[alive_idx]
+    actions_alive = actions_all[alive_idx]
+    num_alive = int(obs_alive.shape[0])
+
+    valid_mask = _compute_valid_action_mask(obs_alive)
+    chosen_valid = valid_mask[np.arange(num_alive), actions_alive]
+    is_move = actions_alive < BZ_N_MOVE
+
+    stats["total_decisions"] += num_alive
+    stats["chosen_move_valid"] += int(np.sum(is_move & chosen_valid))
+    stats["chosen_move_invalid"] += int(np.sum(is_move & (~chosen_valid)))
+    stats["chosen_attack_valid"] += int(np.sum((~is_move) & chosen_valid))
+    stats["chosen_attack_invalid"] += int(np.sum((~is_move) & (~chosen_valid)))
+
+    if hasattr(policy, "m") and hasattr(policy, "device"):
+        logits = policy.m(torch.as_tensor(obs_alive, dtype=torch.float32, device=policy.device))
+        if isinstance(logits, (tuple, list)):
+            logits = logits[0]
+        probs_np = torch.softmax(logits, dim=-1).detach().cpu().numpy()
+        mov_valid = valid_mask[:, :BZ_N_MOVE]
+        att_valid = valid_mask[:, BZ_N_MOVE:]
+        stats["prob_move_invalid_sum"] += float((probs_np[:, :BZ_N_MOVE] * (~mov_valid)).sum())
+        stats["prob_attack_invalid_sum"] += float((probs_np[:, BZ_N_MOVE:] * (~att_valid)).sum())
+
+
+def _finalize_action_stats(stats: dict[str, float | int]) -> dict[str, float]:
+    total = max(1, int(stats["total_decisions"]))
+    move_total = int(stats["chosen_move_valid"]) + int(stats["chosen_move_invalid"])
+    attack_total = int(stats["chosen_attack_valid"]) + int(stats["chosen_attack_invalid"])
+    return {
+        "move_pct": 100.0 * move_total / total,
+        "attack_pct": 100.0 * attack_total / total,
+        "move_invalid_pct": 100.0 * int(stats["chosen_move_invalid"]) / total,
+        "attack_invalid_pct": 100.0 * int(stats["chosen_attack_invalid"]) / total,
+        "prob_move_invalid_pct": 100.0 * float(stats["prob_move_invalid_sum"]) / total,
+        "prob_attack_invalid_pct": 100.0 * float(stats["prob_attack_invalid_sum"]) / total,
+    }
+
+
+def _save_action_validity_plot(
+    plot_path: Path,
+    team_rows: list[tuple[str, dict[str, float]]],
+    setting: str,
+    seed: int,
+) -> None:
+    """Vẽ biểu đồ 100% Move/Attack, Invalid đã chọn (gạch chéo) và Invalid Prob Mass (tô nhạt đè)."""
+    plot_path.parent.mkdir(parents=True, exist_ok=True)
+    y_labels = [label for label, _ in team_rows]
+    mv_tot = np.array([row["move_pct"] for _, row in team_rows], dtype=np.float64)
+    at_tot = np.array([row["attack_pct"] for _, row in team_rows], dtype=np.float64)
+    mv_inv = np.array([row["move_invalid_pct"] for _, row in team_rows], dtype=np.float64)
+    at_inv = np.array([row["attack_invalid_pct"] for _, row in team_rows], dtype=np.float64)
+    pmv_inv = np.array([row["prob_move_invalid_pct"] for _, row in team_rows], dtype=np.float64)
+    pat_inv = np.array([row["prob_attack_invalid_pct"] for _, row in team_rows], dtype=np.float64)
+
+    n_rows = len(team_rows)
+    y = np.arange(n_rows, dtype=np.float64)
+    fig, ax = plt.subplots(figsize=(14.0, max(3.8, 1.15 * n_rows + 1.8)))
+    c_mv_valid, c_mv_inv, c_mv_prob = "#2563eb", "#1d4ed8", "#bfdbfe"
+    c_at_valid, c_at_inv, c_at_prob = "#ea580c", "#c2410c", "#fed7aa"
+    bar_h = 0.48
+
+    ax.barh(y, mv_tot, height=bar_h, color=c_mv_valid, edgecolor="none", zorder=2)
+    ax.barh(y, at_tot, left=mv_tot, height=bar_h, color=c_at_valid, edgecolor="none", zorder=2)
+    for yi, x_split in zip(y, mv_tot):
+        ax.plot([x_split, x_split], [yi - bar_h / 2.0, yi + bar_h / 2.0], color="white", linewidth=1.8, zorder=4)
+
+    ax.barh(y, mv_inv, left=0.0, height=bar_h, color=c_mv_inv, hatch="////", edgecolor="#eff6ff", linewidth=0.0, zorder=3)
+    ax.barh(y, at_inv, left=100.0 - at_inv, height=bar_h, color=c_at_inv, hatch="////", edgecolor="#fff7ed", linewidth=0.0, zorder=3)
+    ax.barh(y, pmv_inv, left=0.0, height=bar_h, color=c_mv_prob, alpha=0.55, edgecolor="#60a5fa", linewidth=0.7, zorder=4)
+    ax.barh(y, pat_inv, left=100.0 - pat_inv, height=bar_h, color=c_at_prob, alpha=0.55, edgecolor="#fb923c", linewidth=0.7, zorder=4)
+    ax.barh(y, np.full(n_rows, 100.0), height=bar_h, color="none", edgecolor="#334155", linewidth=0.8, zorder=6)
+
+    for idx, yi in enumerate(y):
+        ax.text(
+            0.0,
+            yi - bar_h / 2.0 - 0.08,
+            f"Move {mv_tot[idx]:.1f}%  |  Inv: {mv_inv[idx]:.2f}%  |  P(Inv): {pmv_inv[idx]:.2f}%",
+            ha="left",
+            va="bottom",
+            fontsize=8.8,
+            color="#1e3a8a",
+            fontweight="bold",
+        )
+        ax.text(
+            100.0,
+            yi - bar_h / 2.0 - 0.08,
+            f"Attack {at_tot[idx]:.1f}%  |  Inv: {at_inv[idx]:.2f}%  |  P(Inv): {pat_inv[idx]:.2f}%",
+            ha="right",
+            va="bottom",
+            fontsize=8.8,
+            color="#9a3412",
+            fontweight="bold",
+        )
+
+    ax.set_xlim(0.0, 100.0)
+    ax.set_xticks([0, 20, 40, 60, 80, 100])
+    ax.set_ylim(-0.65, y[-1] + 0.55)
+    ax.set_yticks(y)
+    ax.set_yticklabels(y_labels, fontsize=9.5, fontweight="bold")
+    ax.invert_yaxis()
+    ax.grid(axis="x", linestyle="--", alpha=0.35, zorder=1)
+    ax.set_xlabel("Tỉ lệ trên tổng số hành động đã thực hiện (100%)", fontsize=10, fontweight="bold")
+    ax.set_title(
+        f"[{setting}, seed={seed}] Phân bố Move vs Attack, Hành động Không hợp lệ & Invalid Prob Mass",
+        fontsize=11.5,
+        fontweight="bold",
+        pad=12,
+    )
+    legend_handles = [
+        Patch(facecolor=c_mv_valid, label="Move (Valid)"),
+        Patch(facecolor=c_mv_inv, hatch="////", edgecolor="#eff6ff", label="Move Invalid (Chosen — từ mép trái)"),
+        Patch(facecolor=c_mv_prob, alpha=0.82, edgecolor="#60a5fa", label="Move Invalid Prob Mass (tô nhạt đè)"),
+        Patch(facecolor=c_at_valid, label="Attack (Valid)"),
+        Patch(facecolor=c_at_inv, hatch="////", edgecolor="#fff7ed", label="Attack Invalid (Chosen — từ mép phải)"),
+        Patch(facecolor=c_at_prob, alpha=0.82, edgecolor="#fb923c", label="Attack Invalid Prob Mass (tô nhạt đè)"),
+    ]
+    ax.legend(handles=legend_handles, loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=3, frameon=True, fontsize=8.8)
+    fig.tight_layout()
+    fig.savefig(plot_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
 
 
 def _model_folder_name(model_path: Path) -> str:
@@ -46,6 +216,27 @@ def _model_folder_name(model_path: Path) -> str:
     if parent and re.match(r"^v\d+", parent, flags=re.IGNORECASE) and not stem.endswith(f"_{parent}"):
         return f"{stem}_{parent}"
     return stem
+
+
+def _load_policy_compatible(model_path: Path) -> Policy:
+    """Nạp TorchScript `.pt`; tự hạ về CPU nếu file cũ bị `torch.jit.trace` hardcode `device("cpu")`."""
+    policy = load_policy(str(model_path))
+    probe_obs = np.zeros((1, 13, 13, 7), dtype=np.float32)
+    try:
+        policy.act(probe_obs)
+        return policy
+    except RuntimeError as error:
+        message = str(error)
+        if "same device" in message or ("cpu" in message and "cuda" in message):
+            print(
+                f"[WARN] '{model_path}' bị hardcode device('cpu') khi trace TorchScript; "
+                "tự động chuyển sang chạy trên CPU để tương thích."
+            )
+            cpu_device = torch.device("cpu")
+            cpu_policy = TorchPolicy(torch.jit.load(str(model_path), map_location=cpu_device), device=cpu_device)
+            cpu_policy.act(probe_obs)
+            return cpu_policy
+        raise
 
 
 def _resolve_opponents(spec: str, seed: int) -> list[tuple[str, Path, Policy]]:
@@ -64,14 +255,13 @@ def _resolve_opponents(spec: str, seed: int) -> list[tuple[str, Path, Policy]]:
             f"Không tìm thấy mô hình '{spec}' và cũng không phải '{HEURISTIC_KEYWORD}' hay tên chiến thuật {list(pool.heuristics)}."
         )
     tag = _model_folder_name(model_path)
-    return [(tag, Path(tag), load_policy(str(model_path)))]
+    return [(tag, Path(tag), _load_policy_compatible(model_path))]
 
 
 def _build_reward_shapers() -> tuple[RewardShaper, dict[str, RewardShaper]]:
     """Khởi tạo shaper nền (chỉ env reward trần) và 4 shaper cho từng thành phần O / C / L / W."""
     base = RewardShaper(
         RewardShaperConfig(
-            outcome_reward=0.0,
             contact_potential_reward=0.0,
             healing_reward=0.0,
             crowding_penalty=0.0,
@@ -87,21 +277,18 @@ def _build_reward_shapers() -> tuple[RewardShaper, dict[str, RewardShaper]]:
         ),
         "contact": RewardShaper(
             RewardShaperConfig(
-                outcome_reward=0.0,
                 healing_reward=0.0,
                 crowding_penalty=0.0,
             )
         ),
         "healing": RewardShaper(
             RewardShaperConfig(
-                outcome_reward=0.0,
                 contact_potential_reward=0.0,
                 crowding_penalty=0.0,
             )
         ),
         "crowding": RewardShaper(
             RewardShaperConfig(
-                outcome_reward=0.0,
                 contact_potential_reward=0.0,
                 healing_reward=0.0,
             )
@@ -195,6 +382,8 @@ def run_match_and_export(
     alive_steps_blue = np.zeros(n_blue, dtype=np.int32)
     red_history: dict[str, list[np.ndarray]] = {k: [] for k in REWARD_TYPES}
     blue_history: dict[str, list[np.ndarray]] = {k: [] for k in REWARD_TYPES}
+    red_action_stats = _init_action_stats()
+    blue_action_stats = _init_action_stats()
 
     while env.agents:
         live = set(env.agents)
@@ -205,6 +394,8 @@ def run_match_and_export(
 
         ar = red_policy.act(xr)
         ab = blue_policy.act(xb)
+        _accumulate_action_stats(red_action_stats, red_policy, xr, mr, ar)
+        _accumulate_action_stats(blue_action_stats, blue_policy, xb, mb, ab)
 
         pre_red = PreActionContext(obs=xr, actions=ar)
         pre_blue = PreActionContext(obs=xb, actions=ab)
@@ -252,6 +443,7 @@ def run_match_and_export(
     blue_csv_path = out_dir / f"{prefix}_blue_rewards.csv"
     red_plot_path = out_dir / f"{prefix}_red_rewards.png"
     blue_plot_path = out_dir / f"{prefix}_blue_rewards.png"
+    action_validity_path = out_dir / f"{prefix}_action_validity.png"
 
     frames[0].save(
         gif_path,
@@ -278,6 +470,15 @@ def run_match_and_export(
         agent_name=blue_agents[rep_blue_idx],
         alive_steps=int(alive_steps_blue[rep_blue_idx]),
     )
+    _save_action_validity_plot(
+        action_validity_path,
+        [
+            (f"Red Team ({red_name})", _finalize_action_stats(red_action_stats)),
+            (f"Blue Team ({blue_name})", _finalize_action_stats(blue_action_stats)),
+        ],
+        setting=setting,
+        seed=seed,
+    )
 
     outputs = {
         "gif": gif_path,
@@ -285,6 +486,7 @@ def run_match_and_export(
         "blue_csv": blue_csv_path,
         "red_plot": red_plot_path,
         "blue_plot": blue_plot_path,
+        "action_validity_plot": action_validity_path,
     }
     return stats, outputs
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from src.common.buffers.base import BaseBuffer
+from src.common.buffers.base import BaseBuffer, ScalarOrMapping
 from src.common.buffers.replay_buffer import ReplayBuffer
 from src.common.buffers.rollout_buffer import RolloutBuffer
 
@@ -20,16 +20,17 @@ class MixedBuffer(BaseBuffer):
 
     def __init__(
         self,
-        rollout_len: int,
+        rollout_length: int,
         num_envs: int,
         num_agents: int,
         batch_size: int = 512,
         replay_capacity: int = 4096,
-        obs_shape: tuple[int, ...] = (13, 13, 7),
-        state_shape: tuple[int, ...] = (9, 9, 7),
+        obs_shape: tuple[int, ...] = (7, 13, 13),
+        state_shape: tuple[int, ...] = (9, 15, 15),
         rollout_device: str | torch.device = "cuda",
         replay_device: str | torch.device = "cuda",
         storage_dtype: str | torch.dtype = torch.float16,
+        team_value_weight: float = 0.5,
     ):
         super().__init__(
             num_envs=num_envs,
@@ -39,13 +40,16 @@ class MixedBuffer(BaseBuffer):
             device=rollout_device,
         )
         self.batch_size = int(batch_size)
+        # Kho on-policy cho policy hiện tại (transition off-policy dùng state_fine làm đại diện)
         self.rollout = RolloutBuffer(
-            rollout_len=rollout_len,
+            rollout_length=rollout_length,
             num_envs=num_envs,
             num_agents=num_agents,
             obs_shape=obs_shape,
             state_shape=state_shape,
+            state_coarse_shape=None,
             device=self.device,
+            team_value_weight=team_value_weight,
         )
         self.replay = ReplayBuffer(
             capacity=replay_capacity,
@@ -73,22 +77,32 @@ class MixedBuffer(BaseBuffer):
         )
         if exported is None:
             return 0
-        obs_f, state_f, act_f, rew_f, mask_f, done_f, nobs_f, nstate_f, nmask_f = exported
+        (
+            obs_flat,
+            state_flat,
+            actions_flat,
+            rewards_flat,
+            masks_flat,
+            dones_flat,
+            next_obs_flat,
+            next_state_flat,
+            next_masks_flat,
+        ) = exported
         self.replay.add_batch(
-            obs=obs_f,
-            state=state_f,
-            actions=act_f,
-            rewards=rew_f,
-            masks=mask_f > 0.5,
-            dones=done_f > 0.5,
-            next_obs=nobs_f,
-            next_state=nstate_f,
-            next_masks=nmask_f > 0.5,
+            obs=obs_flat,
+            state=state_flat,
+            actions=actions_flat,
+            rewards=rewards_flat,
+            masks=masks_flat > 0.5,
+            dones=dones_flat > 0.5,
+            next_obs=next_obs_flat,
+            next_state=next_state_flat,
+            next_masks=next_masks_flat > 0.5,
         )
-        return int(obs_f.shape[0])
+        return int(obs_flat.shape[0])
 
     def reset(self) -> None:
-        """Đổ dữ liệu rollout của policy cũ sang ReplayBuffer trước khi reset RolloutBuffer."""
+        """Đổ dữ liệu rollout của policy cũ sang `ReplayBuffer` trước khi reset `RolloutBuffer`."""
         self.flush_rollout_to_replay()
         self.rollout.reset()
 
@@ -103,14 +117,20 @@ class MixedBuffer(BaseBuffer):
         state,
         actions,
         log_probs,
-        rewards,
-        values,
+        rewards: ScalarOrMapping,
+        values: ScalarOrMapping,
         dones,
         masks,
         next_obs=None,
         next_state=None,
         next_masks=None,
+        action_masks=None,
+        truncations=None,
+        truncation_values=None,
+        state_coarse=None,
+        next_state_coarse=None,
     ) -> None:
+        """Ghi transition hiện tại vào `self.rollout` (tầng on-policy của MixedBuffer)."""
         self.rollout.add(
             obs=obs,
             state=state,
@@ -123,6 +143,11 @@ class MixedBuffer(BaseBuffer):
             next_obs=next_obs,
             next_state=next_state,
             next_masks=next_masks,
+            action_masks=action_masks,
+            truncations=truncations,
+            truncation_values=truncation_values,
+            state_coarse=state_coarse,
+            next_state_coarse=next_state_coarse,
         )
 
     def iter_transition_minibatches(
@@ -139,38 +164,43 @@ class MixedBuffer(BaseBuffer):
         if not has_rollout and not has_replay:
             return
 
-        dev = target_device or self.device
+        target = target_device or self.device
         if not has_rollout:
-            yield from self.replay.iter_transition_minibatches(minibatch_size, target_device=dev)
+            yield from self.replay.iter_transition_minibatches(minibatch_size, target_device=target)
             return
 
-        on_data = self.rollout.export_transitions(
+        on_policy_data = self.rollout.export_transitions(
             last_obs=last_obs,
             last_state=last_state,
             last_alive=last_alive,
         )
-        n_on = int(on_data[0].shape[0])
-        n_off = min(max(0, self.batch_size - n_on), len(self.replay)) if has_replay else 0
+        num_on_policy = int(on_policy_data[0].shape[0])
+        num_off_policy = min(max(0, self.batch_size - num_on_policy), len(self.replay)) if has_replay else 0
 
-        if n_off == 0:
-            data = tuple(
-                t if t.device == dev else t.to(dev, non_blocking=(dev.type == "cuda"))
-                for t in on_data
+        if num_off_policy == 0:
+            combined_data = tuple(
+                tensor if tensor.device == target else tensor.to(target, non_blocking=(target.type == "cuda"))
+                for tensor in on_policy_data
             )
-            total = n_on
+            total_transitions = num_on_policy
         else:
-            off_idx = torch.randperm(len(self.replay), device=self.replay.device)[:n_off]
-            off_data = self.replay._gather_indices(off_idx, dev)
-            data = tuple(
+            off_policy_indices = torch.randperm(len(self.replay), device=self.replay.device)[:num_off_policy]
+            off_policy_data = self.replay._gather_indices(off_policy_indices, target)
+            combined_data = tuple(
                 torch.cat(
-                    [t_on if t_on.device == dev else t_on.to(dev, non_blocking=(dev.type == "cuda")), t_off],
+                    [
+                        tensor_on
+                        if tensor_on.device == target
+                        else tensor_on.to(target, non_blocking=(target.type == "cuda")),
+                        tensor_off,
+                    ],
                     dim=0,
                 )
-                for t_on, t_off in zip(on_data, off_data)
+                for tensor_on, tensor_off in zip(on_policy_data, off_policy_data)
             )
-            total = n_on + n_off
+            total_transitions = num_on_policy + num_off_policy
 
-        perm = torch.randperm(total, device=dev)
-        for start in range(0, total, minibatch_size):
-            sel = perm[start : start + minibatch_size]
-            yield tuple(t[sel] for t in data)
+        permutation = torch.randperm(total_transitions, device=target)
+        for start in range(0, total_transitions, minibatch_size):
+            selected = permutation[start : start + minibatch_size]
+            yield tuple(tensor[selected] for tensor in combined_data)

@@ -1,13 +1,10 @@
-"""Kiến trúc mạng MAPPO Baseline v2.1:
-    Shared Decentralized Actor + Centralized Dual-Value Critic.
-    - Visible mask: zero-out ngoài diamond quan sát + kênh mask thứ 8 (báo hiệu vùng không quan sát được).
-    - 2D Sinusoidal Positional Encoding: thêm coordinate awareness vào feature map sau stem conv.
-    - Dual-scale ObsFeature: nhánh global (3×3 sau Conv5×5 s=4) + nhánh local (5×5 quanh tâm).
-    - Bilinear Action-conditioned Head: logits[..., a] = <trunk(obs_feat), act_emb[a]> + act_bias[a].
-    - Gate fusion for IndividualValueHead.
-    
-Tất cả tensor bên trong PyTorch dùng bố cục channel-first (`[B, N, 7, 13, 13]` cho Obs và
-`[B, 7, 45, 45]` cho Global State). Không dùng Agent ID, tọa độ toàn cục, Transformer, 2D RoPE.
+"""Kiến trúc MAPPO theo `docs/algorithms/MAPPO_BattleZones_Architecture.md`:
+    - Actor: `NearbyEncoder (5x5)` + `InsightEncoder (13x13 + visibility mask + confidence spatial diffusion -> 5x5)`
+      + 21 Spatial Action Maps (`5x5`) + 21 Vector Action Embeddings + Base Policy Head + Action-Conditioned Scorer
+      + `ValidityPredictor` (chia sẻ Nearby features) + `ActionEffectivenessMask` (`-1e8`).
+    - Unified Critic: `StateCritic` (`state_fine 15x15x9` + `state_coarse 9x9x9` -> `[B, 64]`)
+      kết hợp `ObservationCritic` (`obs + state_feature -> value [B, N]`).
+    - Hợp đồng TorchScript (`save_policy`): `obs: float32 (N, 13, 13, 7) -> logits: float32 (N, 21)` hữu hạn.
 """
 
 from __future__ import annotations
@@ -15,7 +12,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-import battle_zones
+import battle_zones as bz
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -29,34 +26,18 @@ ALG_FAMILY = "policy-based"
 
 OBSERVATION_SIZE = 13
 OBSERVATION_CENTER = 6
-OBSERVATION_CHANNELS = 7          # Kênh quan sát gốc từ môi trường
-STATE_SIZE = 15
-STATE_CHANNELS = 9
-NUM_ACTIONS = int(battle_zones.N_ACTIONS)
+OBSERVATION_CHANNELS = 7
+NEARBY_SIZE = 5
+NEARBY_CENTER = 2
+STATE_FINE_SIZE = 15
+STATE_COARSE_SIZE = 9
+STATE_PROCESSED_CHANNELS = 9
+NUM_ACTIONS = int(bz.N_ACTIONS)
 ACTION_MASK_VALUE = -1e8
 
 
-# --- Kernel Optimization Helpers ---
-def setup_kernel_optimizations() -> None:
-    """Bật cuDNN autotune (`benchmark`) và TF32 theo API hiện đại của PyTorch 2.x."""
-    if torch.backends.cudnn.is_available():
-        torch.backends.cudnn.benchmark = True
-    if torch.cuda.is_available():
-        torch.set_float32_matmul_precision("high")
-    if hasattr(torch.backends.cudnn, "allow_tf32"):
-        torch.backends.cudnn.allow_tf32 = True
-
-
-def _to_channels_last(module: nn.Module) -> nn.Module:
-    """Chuyển trọng số Conv2d sang memory format `channels_last`."""
-    for child in module.modules():
-        if isinstance(child, nn.Conv2d):
-            child.to(memory_format=torch.channels_last)
-    return module
-
-
 def init_orthogonal(module: nn.Module, gain: float = math.sqrt(2.0)) -> nn.Module:
-    """Khởi tạo Orthogonal cho Conv2d/Linear với bias bằng 0."""
+    """Khởi tạo Orthogonal cho Conv2d/Linear và zero bias."""
     if isinstance(module, (nn.Conv2d, nn.Linear)):
         nn.init.orthogonal_(module.weight, gain=gain)
         if module.bias is not None:
@@ -65,709 +46,546 @@ def init_orthogonal(module: nn.Module, gain: float = math.sqrt(2.0)) -> nn.Modul
 
 
 def move_hwc_to_chw(observation: Tensor) -> Tensor:
-    """Chuyển tensor từ channel-last `(..., H, W, C)` sang channel-first `(..., C, H, W)`."""
+    """Chuyển tensor từ `(..., H, W, C)` sang `(..., C, H, W)`."""
+    if observation.ndim < 3:
+        raise ValueError(f"Kỳ vọng tensor >= 3 chiều, nhận shape {tuple(observation.shape)}.")
     return observation.movedim(-1, -3).contiguous()
-
-
-def _build_sinusoidal_pe_2d(channels: int, size: int) -> Tensor:
-    """Xây dựng 2D Sinusoidal Positional Encoding `[1, channels, size, size]`.
-
-    Yêu cầu `channels % 4 == 0`. Chia kênh làm 2 nửa: nửa đầu mã hoá trục dọc (row),
-    nửa sau mã hoá trục ngang (col). Mỗi nửa dùng sin/cos ở `channels // 4` tần số khác nhau,
-    biên độ trong `[-1, 1]` (chuẩn ViT).
-    """
-    if channels % 4 != 0:
-        raise ValueError(
-            f"Sinusoidal 2D PE yêu cầu channels % 4 == 0, nhận {channels}."
-        )
-    half = channels // 2
-    quarter = channels // 4
-    pos = torch.arange(size, dtype=torch.float32)
-    omega = torch.arange(quarter, dtype=torch.float32) / max(quarter, 1)
-    omega = 1.0 / (10000.0 ** omega)                           # [quarter]
-    angles = pos[:, None] * omega[None, :]                     # [size, quarter]
-    emb = torch.cat([torch.sin(angles), torch.cos(angles)], dim=1)  # [size, half]
-
-    pe = torch.zeros(1, channels, size, size)
-    pe[0, :half, :, :] = emb.T.unsqueeze(-1)                   # row embedding, broadcast theo cột
-    pe[0, half:, :, :] = emb.T.unsqueeze(-2)                   # col embedding, broadcast theo hàng
-    return pe
 
 
 @dataclass
 class MAPPONetworkConfig:
-    """Cấu hình kiến trúc MAPPO Baseline v2.1."""
+    """Cấu hình kiến trúc mạng MAPPO (Nearby/Insight Actor + Unified Obs+State Critic)."""
 
-    obs_channels: int = 32
-    state_channels: int = 64
-    num_residual_blocks: int = 2
-    obs_embed_dim: int = 128
-    state_embed_dim: int = 128
-    actor_hidden_dims: tuple[int, ...] = (128,)
-    action_embed_dim: int = 64                 # Số chiều embedding của action (bilinear)
-    critic_hidden_dims: tuple[int, ...] = (128, 64)
-    mask_moves_into_walls: bool = True
+    nearby_channels: int = 32
+    insight_channels: int = 32
+    fusion_channels: int = 64
+    action_embedding_dimension: int = 32
+    policy_hidden_dimension: int = 128
+    scorer_hidden_dimension: int = 64
+    action_correction_scale: float = 0.5
+    validity_hidden_channels: int = 16
+    use_coarse_state: bool = True
+    state_feature_dimension: int = 64
+    critic_hidden_dimension: int = 64
+    mask_blocked_moves: bool = True
     mask_empty_attacks: bool = True
-    use_channels_last: bool = True
-    use_visible_mask: bool = True              # Bật visible mask + kênh mask
-    use_2d_sinusoidal_pe: bool = True          # Bật 2D Sinusoidal PE
-    local_crop_radius: int = 2                 # Bán kính crop nhánh local (→ (2r+1)²)
 
 
-# --- Components ---
-class ResidualBlock(nn.Module):
-    """Khối Residual CNN 2D cơ bản giữ nguyên kích thước không gian (`3x3`, `padding=1`)."""
+class ActionEffectivenessMask(nn.Module):
+    """Bảng hình học hành động 5x5, visibility mask 13x13 và Action Effectiveness Mask."""
 
-    def __init__(self, channels: int):
+    def __init__(self, mask_blocked_moves: bool = True, mask_empty_attacks: bool = True):
         super().__init__()
-        self.conv1 = init_orthogonal(nn.Conv2d(channels, channels, kernel_size=3, padding=1))
-        self.conv2 = init_orthogonal(nn.Conv2d(channels, channels, kernel_size=3, padding=1))
-
-    def forward(self, inputs: Tensor) -> Tensor:
-        output = F.relu(inputs)
-        output = F.relu(self.conv1(output), inplace=True)
-        output = self.conv2(output)
-        return F.relu(inputs + output, inplace=True)
-
-
-class ActionMasker(nn.Module):
-    """Tính mặt nạ hành động hợp lệ `M_i in {0, 1}^21` hoàn toàn từ local observation."""
-
-    def __init__(self, mask_moves_into_walls: bool = True, mask_empty_attacks: bool = True):
-        super().__init__()
-        self.mask_moves_into_walls = bool(mask_moves_into_walls)
+        self.mask_blocked_moves = bool(mask_blocked_moves)
         self.mask_empty_attacks = bool(mask_empty_attacks)
 
-        move_offsets = list(battle_zones.env.MOVE_OFFSETS)
-        attack_offsets = list(battle_zones.env.ATTACK_OFFSETS)
-        self.stay_index = move_offsets.index((0, 0))
+        move_offsets = list(bz.env.MOVE_OFFSETS)
+        attack_offsets = list(bz.env.ATTACK_OFFSETS)
+        all_offsets = move_offsets + attack_offsets
+        self.num_move_actions = len(move_offsets)
+        self.num_attack_actions = len(attack_offsets)
+        self.stay_action_index = move_offsets.index((0, 0))
 
+        # Visibility mask hình tròn bán kính 6 trên lưới 13x13
+        grid_coords = torch.arange(OBSERVATION_SIZE, dtype=torch.float32) - OBSERVATION_CENTER
+        distance_squared = grid_coords[:, None] ** 2 + grid_coords[None, :] ** 2
+        visibility = (distance_squared <= 36.0 + 1e-6).to(dtype=torch.float32)
+        self.register_buffer("visibility_mask", visibility.view(1, 1, OBSERVATION_SIZE, OBSERVATION_SIZE), persistent=False)
+
+        # 21 spatial action maps cố định trên lưới 5x5 quanh tâm (2, 2)
+        spatial_maps = torch.zeros((1, NUM_ACTIONS, NEARBY_SIZE, NEARBY_SIZE), dtype=torch.float32)
+        action_rows_nearby: list[int] = []
+        action_cols_nearby: list[int] = []
+        for action_index, (dx, dy) in enumerate(all_offsets):
+            row = NEARBY_CENTER + dy
+            col = NEARBY_CENTER + dx
+            spatial_maps[0, action_index, row, col] = 1.0
+            action_rows_nearby.append(row)
+            action_cols_nearby.append(col)
+        self.register_buffer("spatial_action_maps", spatial_maps, persistent=False)
+        self.register_buffer("action_rows_nearby", torch.tensor(action_rows_nearby, dtype=torch.long), persistent=False)
+        self.register_buffer("action_cols_nearby", torch.tensor(action_cols_nearby, dtype=torch.long), persistent=False)
+
+        # Tọa độ trên obs 13x13 phục vụ kiểm tra tính hiệu lực và gather validity map 5x5
         self.register_buffer(
-            "_move_rows",
+            "move_rows_obs",
             torch.tensor([OBSERVATION_CENTER + dy for _, dy in move_offsets], dtype=torch.long),
+            persistent=False,
         )
         self.register_buffer(
-            "_move_cols",
+            "move_cols_obs",
             torch.tensor([OBSERVATION_CENTER + dx for dx, _ in move_offsets], dtype=torch.long),
+            persistent=False,
         )
         self.register_buffer(
-            "_attack_rows",
+            "attack_rows_obs",
             torch.tensor([OBSERVATION_CENTER + dy for _, dy in attack_offsets], dtype=torch.long),
+            persistent=False,
         )
         self.register_buffer(
-            "_attack_cols",
+            "attack_cols_obs",
             torch.tensor([OBSERVATION_CENTER + dx for dx, _ in attack_offsets], dtype=torch.long),
+            persistent=False,
+        )
+        self.register_buffer(
+            "move_rows_nearby",
+            torch.tensor([NEARBY_CENTER + dy for _, dy in move_offsets], dtype=torch.long),
+            persistent=False,
+        )
+        self.register_buffer(
+            "move_cols_nearby",
+            torch.tensor([NEARBY_CENTER + dx for dx, _ in move_offsets], dtype=torch.long),
+            persistent=False,
+        )
+        self.register_buffer(
+            "attack_rows_nearby",
+            torch.tensor([NEARBY_CENTER + dy for _, dy in attack_offsets], dtype=torch.long),
+            persistent=False,
+        )
+        self.register_buffer(
+            "attack_cols_nearby",
+            torch.tensor([NEARBY_CENTER + dx for dx, _ in attack_offsets], dtype=torch.long),
+            persistent=False,
         )
 
     @torch.no_grad()
-    def compute_valid_mask(self, observation_chw: Tensor) -> Tensor:
-        if self.mask_moves_into_walls:
-            move_valid = observation_chw[..., 0, self._move_rows, self._move_cols] <= 0.5
+    def compute_effectiveness_mask(self, obs_chw: Tensor) -> Tensor:
+        """Tính Action Effectiveness Mask bool `[..., 21]` trước khi sampling."""
+        prefix_shape = obs_chw.shape[:-3]
+        if self.mask_blocked_moves:
+            obstacle_at_move = obs_chw[..., 0, self.move_rows_obs, self.move_cols_obs]
+            ally_at_move = obs_chw[..., 1, self.move_rows_obs, self.move_cols_obs]
+            enemy_at_move = obs_chw[..., 3, self.move_rows_obs, self.move_cols_obs]
+            move_valid = (obstacle_at_move + ally_at_move + enemy_at_move) <= 0.5
         else:
-            move_valid = torch.ones(
-                (*observation_chw.shape[:-3], len(self._move_rows)),
-                dtype=torch.bool,
-                device=observation_chw.device,
-            )
-        move_valid[..., self.stay_index] = True
+            # Dùng new_ones để giữ device động theo obs_chw khi trace TorchScript (tránh hardcode "cpu")
+            move_valid = obs_chw.new_ones((*prefix_shape, self.num_move_actions), dtype=torch.bool)
+        move_valid[..., self.stay_action_index] = True
 
         if self.mask_empty_attacks:
-            attack_valid = observation_chw[..., 3, self._attack_rows, self._attack_cols] > 0.5
+            attack_valid = obs_chw[..., 3, self.attack_rows_obs, self.attack_cols_obs] > 0.5
         else:
-            attack_valid = torch.ones(
-                (*observation_chw.shape[:-3], len(self._attack_rows)),
-                dtype=torch.bool,
-                device=observation_chw.device,
-            )
-        return torch.cat([move_valid, attack_valid], dim=-1)
+            attack_valid = obs_chw.new_ones((*prefix_shape, self.num_attack_actions), dtype=torch.bool)
+
+        return torch.cat((move_valid, attack_valid), dim=-1)
 
     @staticmethod
-    def apply_mask(logits: Tensor, action_mask: Tensor | None) -> Tensor:
+    def apply_hard_mask(raw_logits: Tensor, action_mask: Tensor | None) -> Tensor:
+        """Áp hard mask bằng `-1e8` (tránh `-inf` theo hợp đồng TorchScript, không truyền `device=` để tránh hardcode khi trace)."""
         if action_mask is None:
-            return logits
-        if not torch.jit.is_tracing() and action_mask.shape != logits.shape:
-            raise ValueError(
-                f"action_mask shape {tuple(action_mask.shape)} không khớp logits {tuple(logits.shape)}."
-            )
-        boolean_mask = action_mask.bool()
-        return logits.masked_fill(~boolean_mask, ACTION_MASK_VALUE)
+            return raw_logits
+        mask_bool = action_mask.to(dtype=torch.bool)
+        return raw_logits.masked_fill(~mask_bool, ACTION_MASK_VALUE)
 
 
-# --- Encoder (Vectorize Representation, Dual-scale) ---
-class ObsEncoder(nn.Module):
-    """Shared Local Observation Encoder (v3.0).
+class NearbyEncoder(nn.Module):
+    """Nhánh Nearby: crop chính xác vùng trung tâm `5x5` quanh agent để giữ chi tiết cận chiến."""
 
-    Pipeline:
-        obs `[..., 7, 13, 13]`
-        → zero-out ngoài diamond + concat mask channel → `[..., 8, 13, 13]`
-        → stem Conv3×3 → ReLU → `[..., 32, 13, 13]`
-        → + 2D Sinusoidal PE (masked) → `[..., 32, 13, 13]`
-        → residual blocks → `[..., 32, 13, 13]`
-        → nhánh global: Conv5×5 s=4 → `[..., 32, 3, 3]` → flatten → Linear → `[..., 128]`
-        → nhánh local:  crop `[4:9, 4:9]` → `[..., 32, 5, 5]` → Conv3×3 → flatten → Linear → `[..., 128]`
-        → sum → `[..., 128]`
-    """
+    def __init__(self, in_channels: int = OBSERVATION_CHANNELS, out_channels: int = 32):
+        super().__init__()
+        self.net = nn.Sequential(
+            init_orthogonal(nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1)),
+            nn.ReLU(inplace=True),
+            init_orthogonal(nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1)),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, obs_chw: Tensor) -> Tensor:
+        """`obs_chw [B, 7, 13, 13] -> nearby_features [B, out_channels, 5, 5]`."""
+        obs_nearby = obs_chw[..., 4:9, 4:9]
+        return self.net(obs_nearby)
+
+
+class InsightEncoder(nn.Module):
+    """Nhánh Insight: `13x13x7 -> Visibility -> 13x13x8 -> AdaptiveAvgPool -> 7x7x8 -> Conv -> 5x5x32 -> GatedConv -> 5x5x32`."""
 
     def __init__(
         self,
         in_channels: int = OBSERVATION_CHANNELS,
-        channels: int = 32,
-        num_residual_blocks: int = 2,
-        embed_dim: int = 128,
-        use_channels_last: bool = True,
-        use_visible_mask: bool = True,
-        use_2d_sinusoidal_pe: bool = True,
-        local_crop_radius: int = 2,
+        out_channels: int = 32,
     ):
         super().__init__()
-        self.in_channels = int(in_channels)                    # kênh gốc từ env (7)
-        self.channels = int(channels)
-        self.num_residual_blocks = int(num_residual_blocks)
-        self.embed_dim = int(embed_dim)
-        self.use_channels_last = bool(use_channels_last)
-        self.use_visible_mask = bool(use_visible_mask)
-        self.use_2d_sinusoidal_pe = bool(use_2d_sinusoidal_pe)
-        self.local_crop_radius = int(local_crop_radius)
-
-        # (1) Diamond visible mask: |i-6| + |j-6| <= 6, buffer [1, 1, 13, 13]
-        if self.use_visible_mask:
-            diamond_radius = OBSERVATION_SIZE // 2
-            mask_2d = torch.zeros(OBSERVATION_SIZE, OBSERVATION_SIZE)
-            for i in range(OBSERVATION_SIZE):
-                for j in range(OBSERVATION_SIZE):
-                    if abs(i - OBSERVATION_CENTER) + abs(j - OBSERVATION_CENTER) <= diamond_radius:
-                        mask_2d[i, j] = 1.0
-            self.register_buffer(
-                "_visible_mask",
-                mask_2d.view(1, 1, OBSERVATION_SIZE, OBSERVATION_SIZE),
-            )
-
-        # (2) 2D Sinusoidal PE (masked by visible region if both enabled, giữ sẵn ở channels_last)
-        if self.use_2d_sinusoidal_pe:
-            pe = _build_sinusoidal_pe_2d(self.channels, OBSERVATION_SIZE)  # [1, C, H, W]
-            if self.use_visible_mask:
-                pe = pe * self._visible_mask                                # chỉ PE trong diamond
-            if self.use_channels_last:
-                pe = pe.to(memory_format=torch.channels_last)
-            self.register_buffer("_pe", pe)
-
-        # (3) Stem conv: nhận in_channels gốc + 1 kênh mask (nếu visible mask bật)
-        stem_in = self.in_channels + (1 if self.use_visible_mask else 0)
         self.stem = nn.Sequential(
-            init_orthogonal(nn.Conv2d(stem_in, self.channels, kernel_size=3, padding=1)),
+            init_orthogonal(nn.Conv2d(in_channels + 1, out_channels, kernel_size=3, stride=1, padding=0)),
             nn.ReLU(inplace=True),
         )
+        # Gated residual convolution
+        self.feature_conv = init_orthogonal(nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1))
+        self.gate_conv = init_orthogonal(nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1), gain=1.0)
 
-        # (4) Residual blocks
-        self.res_blocks = nn.Sequential(
-            *[ResidualBlock(self.channels) for _ in range(self.num_residual_blocks)]
-        )
-
-        # (5) Nhánh global 
-        self.global_tail = nn.Sequential(
-            init_orthogonal(nn.Conv2d(self.channels, self.channels, kernel_size=5, stride=4, padding=0)),
-            nn.ReLU(inplace=True),
-        )
-        global_flat_dim = self.channels * 3 * 3
-        self.proj_global = nn.Sequential(
-            nn.Flatten(),
-            init_orthogonal(nn.Linear(global_flat_dim, self.embed_dim)),
-            nn.ReLU(inplace=True),
-        )
-
-        # (6) Nhánh local: crop (2r+1)² quanh tâm → Conv3×3 → flatten → Linear
-        crop_size = 2 * self.local_crop_radius + 1
-        self.local_conv = init_orthogonal(
-            nn.Conv2d(self.channels, self.channels, kernel_size=3, padding=1)
-        )
-        self.local_act = nn.ReLU(inplace=True)
-        local_flat_dim = self.channels * crop_size * crop_size
-        self.proj_local = nn.Sequential(
-            nn.Flatten(),
-            init_orthogonal(nn.Linear(local_flat_dim, self.embed_dim)),
-            nn.ReLU(inplace=True),
-        )
-
-        if self.use_channels_last:
-            _to_channels_last(self.stem)
-            _to_channels_last(self.res_blocks)
-            _to_channels_last(self.global_tail)
-            # Bỏ local_conv ra khỏi channels_last: spatial 5x5 nhỏ, regular format nhanh hơn
-
-    def _prepare_input(self, flat_chw: Tensor) -> Tensor:
-        """Zero-out ngoài diamond và ghép kênh mask trong 1 lần cấp phát duy nhất."""
-        if not self.use_visible_mask:
-            return flat_chw
-        batch = flat_chw.shape[0]
-        out = flat_chw.new_empty(
-            batch,
-            self.in_channels + 1,
-            flat_chw.shape[-2],
-            flat_chw.shape[-1],
-        )
-        out[:, : self.in_channels].copy_(flat_chw)
-        out[:, : self.in_channels].mul_(self._visible_mask)
-        out[:, self.in_channels :].copy_(self._visible_mask)
-        return out
-
-    def forward(self, observation: Tensor) -> Tensor:
-        """Mã hoá observation: 5D `[B, N, 7, 13, 13] -> [B, N, 128]` hoặc 4D `[N, 7, 13, 13] -> [N, 128]`."""
-        is_5d = observation.ndim == 5
-        if is_5d:
-            batch_size, num_agents, channels, height, width = observation.shape
-            flat = observation.reshape(batch_size * num_agents, channels, height, width)
-        elif observation.ndim == 4:
-            flat = observation
-        else:
-            raise ValueError(
-                f"ObsEncoder kỳ vọng tensor 4D hoặc 5D, nhận shape {tuple(observation.shape)}."
-            )
-
-        # Mask channel + zero-out ngoài diamond
-        x = self._prepare_input(flat)                                     # [B*N, 8, 13, 13]
-        if self.use_channels_last:
-            x = x.contiguous(memory_format=torch.channels_last)
-
-        # Stem
-        x = self.stem(x)                                                  # [B*N, 32, 13, 13]
-
-        # + 2D Sinusoidal PE (cả x và _pe đều ở channels_last nên không cần re-contiguous)
-        if self.use_2d_sinusoidal_pe:
-            x = x + self._pe                                              # broadcast [1, 32, 13, 13]
-
-        # Residual blocks
-        x = self.res_blocks(x)                                            # [B*N, 32, 13, 13]
-
-        # Nhánh global
-        g = self.global_tail(x)                                           # [B*N, 32, 3, 3]
-        g = self.proj_global(g)                                           # [B*N, embed_dim]
-
-        # Nhánh local (regular contiguous format cho spatial 5x5)
-        r = self.local_crop_radius
-        c = OBSERVATION_CENTER
-        local = x[:, :, c - r : c + r + 1, c - r : c + r + 1].contiguous()  # [B*N, 32, 2r+1, 2r+1]
-        local = self.local_act(self.local_conv(local))
-        local = self.proj_local(local)                                      # [B*N, embed_dim]
-
-        # Kết hợp
-        features = g + local                                              # [B*N, embed_dim]
-
-        if is_5d:
-            return features.reshape(batch_size, num_agents, self.embed_dim)
-        return features
+    def forward(self, obs_chw: Tensor, visibility_mask: Tensor) -> Tensor:
+        """`obs_chw [B, 7, 13, 13], visibility_mask [1, 1, 13, 13] -> insight_features [B, out_channels, 5, 5]`."""
+        batch_size = obs_chw.shape[0]
+        # 1. Visibility masking
+        visible = visibility_mask.expand(batch_size, -1, -1, -1)  # [B, 1, 13, 13]
+        # 2. Concatenate visibility channel
+        stem_input = torch.cat((obs_chw, visible), dim=1)      # [B, 8, 13, 13]
+        # 3. Compress raw observation: 13x13 -> 7x7
+        pooled = F.adaptive_avg_pool2d(stem_input, output_size=(7, 7))  # [B, 8, 7, 7]
+        # 4. Convolution: 7x7 -> 5x5
+        hidden = self.stem(pooled)                                # [B, 32, 5, 5]
+        # 5. Gated residual convolution
+        candidate = F.relu(self.feature_conv(hidden))             # [B, 32, 5, 5]
+        gate = torch.sigmoid(self.gate_conv(hidden))              # [B, 32, 5, 5]
+        return hidden + gate * (candidate - hidden)               # [B, 32, 5, 5]
 
 
-class StateEncoder(nn.Module):
-    """Global State Encoder: `[B, 9, 45, 45] -> Pool 3x3 (Avg+Max) [B, 14, 15, 15] -> Residual CNN -> GAP -> [B, 128]`."""
+class ValidityPredictor(nn.Module):
+    """Head dự đoán multi-label validity cho 21 action trực tiếp từ 3 kênh `(obstacle, my_presence, other_presence)` tại vùng `5x5`."""
 
-    def __init__(
-        self,
-        in_channels: int = STATE_CHANNELS,
-        channels: int = 64,
-        num_residual_blocks: int = 2,
-        embed_dim: int = 128,
-        use_channels_last: bool = True,
-    ):
+    def __init__(self, hidden_channels: int = 16):
         super().__init__()
-        self.in_channels = int(in_channels)
-        self.channels = int(channels)
-        self.num_residual_blocks = int(num_residual_blocks)
-        self.embed_dim = int(embed_dim)
-        self.use_channels_last = bool(use_channels_last)
-
-        residual_blocks = [ResidualBlock(self.channels) for _ in range(self.num_residual_blocks)]
-        self.cnn = nn.Sequential(
-            init_orthogonal(nn.Conv2d(self.in_channels, self.channels, kernel_size=3, padding=1)),
+        self.register_buffer("presence_channels", torch.tensor([0, 1, 3], dtype=torch.long), persistent=False)
+        self.head = nn.Sequential(
+            init_orthogonal(nn.Conv2d(3, hidden_channels, kernel_size=1)),
             nn.ReLU(inplace=True),
-            *residual_blocks,
+            init_orthogonal(nn.Conv2d(hidden_channels, 2, kernel_size=1), gain=0.1),
         )
-        if self.use_channels_last:
-            _to_channels_last(self.cnn)
+        # Bias riêng từng action để phân biệt `stay` tại tâm (2, 2) khỏi ô có đồng minh khác
+        self.action_bias = nn.Parameter(torch.zeros(NUM_ACTIONS))
 
-        self.proj = nn.Sequential(
+    def forward(
+        self,
+        obs_chw: Tensor,
+        move_rows_nearby: Tensor,
+        move_cols_nearby: Tensor,
+        attack_rows_nearby: Tensor,
+        attack_cols_nearby: Tensor,
+    ) -> Tensor:
+        """`obs_chw [B, 7, 13, 13]` -> cắt `[B, 3, 5, 5]` -> `validity_logits [B, 21]`."""
+        nearby_presence = torch.index_select(obs_chw[:, :, 4:9, 4:9], 1, self.presence_channels)  # [B, 3, 5, 5]
+        maps = self.head(nearby_presence)                                                         # [B, 2, 5, 5]
+        move_logits = maps[:, 0, move_rows_nearby, move_cols_nearby]                              # [B, 13]
+        attack_logits = maps[:, 1, attack_rows_nearby, attack_cols_nearby]                        # [B, 8]
+        return torch.cat((move_logits, attack_logits), dim=-1) + self.action_bias                 # [B, 21]
+
+
+class MAPPOActor(nn.Module):
+    """Actor stateless hai nhánh Nearby/Insight + 21 Spatial/Vector Action Embeddings + ValidityPredictor."""
+
+    def __init__(self, config: MAPPONetworkConfig, action_masker: ActionEffectivenessMask):
+        super().__init__()
+        self.config = config
+        self.action_masker = action_masker
+
+        self.nearby_encoder = NearbyEncoder(OBSERVATION_CHANNELS, config.nearby_channels)
+        self.insight_encoder = InsightEncoder(OBSERVATION_CHANNELS, config.insight_channels)
+        self.validity_predictor = ValidityPredictor(config.validity_hidden_channels)
+
+        fusion_input_channels = config.nearby_channels + config.insight_channels + NUM_ACTIONS
+        self.fusion_cnn = nn.Sequential(
+            init_orthogonal(nn.Conv2d(fusion_input_channels, config.fusion_channels, kernel_size=3, padding=1)),
+            nn.ReLU(inplace=True),
+            init_orthogonal(nn.Conv2d(config.fusion_channels, config.fusion_channels, kernel_size=3, padding=1)),
+            nn.ReLU(inplace=True),
+        )
+
+        # Base policy head
+        self.base_mlp = nn.Sequential(
+            init_orthogonal(nn.Linear(config.fusion_channels * NEARBY_SIZE * NEARBY_SIZE, config.policy_hidden_dimension)),
+            nn.ReLU(inplace=True),
+        )
+        self.base_policy_head = init_orthogonal(nn.Linear(config.policy_hidden_dimension, NUM_ACTIONS), gain=0.01)
+
+        # Action-conditioned scorer
+        self.vector_action_embeddings = nn.Embedding(NUM_ACTIONS, config.action_embedding_dimension)
+        nn.init.orthogonal_(self.vector_action_embeddings.weight, gain=0.5)
+
+        scorer_input_dimension = config.fusion_channels * 2 + config.action_embedding_dimension
+        self.action_conditioned_mlp = nn.Sequential(
+            init_orthogonal(nn.Linear(scorer_input_dimension, config.scorer_hidden_dimension)),
+            nn.ReLU(inplace=True),
+            init_orthogonal(nn.Linear(config.scorer_hidden_dimension, config.scorer_hidden_dimension)),
+            nn.ReLU(inplace=True),
+        )
+        self.query_projection = init_orthogonal(
+            nn.Linear(config.policy_hidden_dimension, config.scorer_hidden_dimension), gain=0.5
+        )
+        self.key_projection = init_orthogonal(
+            nn.Linear(config.scorer_hidden_dimension, config.scorer_hidden_dimension), gain=0.5
+        )
+        self.correction_scale = float(config.action_correction_scale)
+        self.scorer_scale = 1.0 / math.sqrt(float(config.scorer_hidden_dimension))
+
+    def forward_components(self, obs_chw: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Trả về `(masked_logits, raw_logits, validity_logits, effective_mask)` với mask tự tính tại Network."""
+        batch_size = obs_chw.shape[0]
+        # Bước 1: Mã hóa 2 nhánh Nearby [B, C, 5, 5] + Insight [B, C, 5, 5]; dự đoán validity [B, 21] từ 3 kênh obs thô 5x5
+        nearby_features = self.nearby_encoder(obs_chw)
+        insight_features = self.insight_encoder(obs_chw, self.action_masker.visibility_mask)
+        validity_logits = self.validity_predictor(
+            obs_chw,
+            self.action_masker.move_rows_nearby,
+            self.action_masker.move_cols_nearby,
+            self.action_masker.attack_rows_nearby,
+            self.action_masker.attack_cols_nearby,
+        )
+
+        # Bước 2: Dung hợp với 21 spatial action maps -> fused_features [B, 64, 5, 5]
+        spatial_maps = self.action_masker.spatial_action_maps.expand(batch_size, -1, -1, -1)
+        fusion_input = torch.cat((nearby_features, insight_features, spatial_maps), dim=1)
+        fused_features = self.fusion_cnn(fusion_input)
+
+        # Bước 3: Tính base_logits [B, 21] từ ngữ cảnh toàn cục của vùng 5x5
+        policy_context = self.base_mlp(fused_features.flatten(1))  # [B, policy_hidden_dimension]
+        base_logits = self.base_policy_head(policy_context)       # [B, 21]
+
+        # Bước 4: Điểm tương thích phụ thuộc hành động (center, target, action_embedding -> scalar bias)
+        center_feature = fused_features[:, :, NEARBY_CENTER, NEARBY_CENTER].unsqueeze(1).expand(-1, NUM_ACTIONS, -1)
+        target_features = fused_features[
+            :, :, self.action_masker.action_rows_nearby, self.action_masker.action_cols_nearby
+        ].transpose(1, 2)  # [B, 21, 64]
+        action_vectors = self.vector_action_embeddings.weight.unsqueeze(0).expand(batch_size, -1, -1)  # [B, 21, D_emb]
+        conditioned_input = torch.cat((center_feature, target_features, action_vectors), dim=-1)
+        conditioned_features = self.action_conditioned_mlp(conditioned_input)  # [B, 21, D_scorer]
+
+        query = self.query_projection(policy_context).unsqueeze(1)  # [B, 1, D_scorer]
+        keys = self.key_projection(conditioned_features)            # [B, 21, D_scorer]
+        correction_scores = (query * keys).sum(dim=-1) * self.scorer_scale
+
+        # Bước 5: Cộng điều chỉnh và tự tính + áp hard Action Effectiveness Mask bằng -1e8 ngay tại Network
+        raw_logits = base_logits + self.correction_scale * correction_scores
+        effective_mask = self.action_masker.compute_effectiveness_mask(obs_chw)
+        masked_logits = ActionEffectivenessMask.apply_hard_mask(raw_logits, effective_mask)
+        return masked_logits, raw_logits, validity_logits, effective_mask
+
+    def forward(self, obs: Tensor) -> Tensor:
+        """Hợp đồng TorchScript: `obs float32 (N, 13, 13, 7) -> masked_logits float32 (N, 21)` hữu hạn."""
+        obs_chw = obs.permute(0, 3, 1, 2).contiguous()
+        masked_logits, _, _, _ = self.forward_components(obs_chw)
+        return masked_logits
+
+
+class StateCritic(nn.Module):
+    """State Critic trích xuất vector toàn cục `[B, 64]` từ state đã nén (`[B, 9, 15, 15]`, `[B, 9, 9, 9]`)."""
+
+    def __init__(self, config: MAPPONetworkConfig):
+        super().__init__()
+        self.use_coarse_state = bool(config.use_coarse_state)
+        self.output_dimension = int(config.state_feature_dimension)
+
+        self.fine_encoder = nn.Sequential(
+            init_orthogonal(nn.Conv2d(STATE_PROCESSED_CHANNELS, 24, kernel_size=3, padding=1)),
+            nn.ReLU(inplace=True),
+            init_orthogonal(nn.Conv2d(24, 48, kernel_size=3, stride=2, padding=1)),
+            nn.ReLU(inplace=True),
+            init_orthogonal(nn.Conv2d(48, 64, kernel_size=3, stride=2, padding=1)),
+            nn.ReLU(inplace=True),
             nn.AdaptiveAvgPool2d(1),
             nn.Flatten(),
-            init_orthogonal(nn.Linear(self.channels, self.embed_dim)),
-            nn.ReLU(inplace=True),
         )
-
-    def forward(self, state: Tensor) -> Tensor:
-        if self.use_channels_last:
-            state = state.contiguous(memory_format=torch.channels_last)
-        return self.proj(self.cnn(state))
-
-
-# --- Actor & Critic ---
-class BilinearActionHead(nn.Module):
-    """Bilinear action-conditioned head.
-
-    `logits[..., a] = <trunk(obs_feat), action_emb[a]> + action_bias[a]`
-
-    Trunk là MLP từ `obs_dim` qua `hidden_dims` xuống `action_embed_dim`.
-    Action embedding học được, mỗi hành động một vector — cho phép tái sử dụng tham số
-    giữa các action tương tự (e.g., `move_up`/`move_down`, `attack_ne`/`attack_sw`).
-
-    Chi phí: `O(B·N·A·action_embed_dim)` — có thể cải tiến lên MLP per action.
-    """
-
-    def __init__(
-        self,
-        obs_dim: int,
-        hidden_dims: tuple[int, ...] = (128,),
-        action_embed_dim: int = 64,
-        num_actions: int = NUM_ACTIONS,
-    ):
-        super().__init__()
-        self.obs_dim = int(obs_dim)
-        self.action_embed_dim = int(action_embed_dim)
-        self.num_actions = int(num_actions)
-
-        trunk_layers: list[nn.Module] = []
-        previous_dim = self.obs_dim
-        for hidden_dim in hidden_dims:
-            trunk_layers.append(init_orthogonal(nn.Linear(previous_dim, int(hidden_dim))))
-            trunk_layers.append(nn.ReLU(inplace=True))
-            previous_dim = int(hidden_dim)
-        # Output chiếu xuống action_embed_dim với gain nhỏ → logits khởi đầu gần 0 (ổn định PPO)
-        trunk_layers.append(init_orthogonal(nn.Linear(previous_dim, self.action_embed_dim), gain=0.01))
-        self.trunk = nn.Sequential(*trunk_layers)
-
-        self.action_emb = nn.Embedding(self.num_actions, self.action_embed_dim)
-        nn.init.orthogonal_(self.action_emb.weight, gain=0.1)
-
-        self.action_bias = nn.Parameter(torch.zeros(self.num_actions))
-
-    def forward(self, observation_features: Tensor) -> Tensor:
-        """`[..., obs_dim] -> logits [..., num_actions]` (chưa áp mask)."""
-        q = self.trunk(observation_features)                 # [..., action_embed_dim]
-        k = self.action_emb.weight                           # [num_actions, action_embed_dim]
-        return torch.matmul(q, k.transpose(-1, -2)) + self.action_bias
-
-
-class Actor(nn.Module):
-    """Decentralized Actor (v3.0) với Bilinear Action-conditioned Head."""
-
-    def __init__(
-        self,
-        obs_encoder: ObsEncoder,
-        action_masker: ActionMasker,
-        hidden_dims: tuple[int, ...] = (128,),
-        action_embed_dim: int = 64,
-        num_actions: int = NUM_ACTIONS,
-    ):
-        super().__init__()
-        self.obs_encoder = obs_encoder
-        self.action_masker = action_masker
-        self.hidden_dims = tuple(hidden_dims)
-        self.action_embed_dim = int(action_embed_dim)
-        self.num_actions = int(num_actions)
-
-        self.head = BilinearActionHead(
-            obs_dim=obs_encoder.embed_dim,
-            hidden_dims=self.hidden_dims,
-            action_embed_dim=self.action_embed_dim,
-            num_actions=self.num_actions,
-        )
-
-    def forward_features(
-        self,
-        observation_features: Tensor,
-        action_mask: Tensor | None = None,
-    ) -> Tensor:
-        """Actor head từ features đã có: `[..., embed_dim] -> logits [..., num_actions]` (đã áp mask)."""
-        logits = self.head(observation_features)
-        return ActionMasker.apply_mask(logits, action_mask)
-
-    def forward(self, observation_hwc: Tensor) -> Tensor:
-        """Hợp đồng TorchPolicy: obs_hwc `[N, 13, 13, 7] -> logits [N, 21]` hữu hạn."""
-        observation_chw = move_hwc_to_chw(observation_hwc)
-        action_mask = self.action_masker.compute_valid_mask(observation_chw)
-        observation_features = self.obs_encoder(observation_chw)
-        return self.forward_features(observation_features, action_mask)
-
-    def distribution(
-        self, observation_features: Tensor, action_mask: Tensor | None = None
-    ) -> Categorical:
-        logits = self.forward_features(observation_features, action_mask)
-        return Categorical(logits=logits)
-
-    def act(
-        self,
-        observation_features: Tensor,
-        action_mask: Tensor | None = None,
-        deterministic: bool = False,
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        logits = self.forward_features(observation_features, action_mask)
-        log_probs_all = logits.log_softmax(dim=-1)
-        probs = log_probs_all.exp()
-        if deterministic:
-            actions = logits.argmax(dim=-1)
+        fused_dimension = 64
+        if self.use_coarse_state:
+            self.coarse_encoder = nn.Sequential(
+                init_orthogonal(nn.Conv2d(STATE_PROCESSED_CHANNELS, 24, kernel_size=3, padding=1)),
+                nn.ReLU(inplace=True),
+                init_orthogonal(nn.Conv2d(24, 32, kernel_size=3, stride=2, padding=1)),
+                nn.ReLU(inplace=True),
+                nn.AdaptiveAvgPool2d(1),
+                nn.Flatten(),
+            )
+            fused_dimension += 32
         else:
-            actions = Categorical(probs=probs, validate_args=False).sample()
-        log_prob = log_probs_all.gather(-1, actions.unsqueeze(-1)).squeeze(-1)
-        entropy = -(probs * log_probs_all).sum(dim=-1)
-        return actions, log_prob, entropy
+            self.coarse_encoder = None
 
-    def evaluate_actions(
-        self,
-        observation_features: Tensor,
-        actions: Tensor,
-        action_mask: Tensor | None = None,
-    ) -> tuple[Tensor, Tensor]:
-        distribution = self.distribution(observation_features, action_mask)
-        return distribution.log_prob(actions.long()), distribution.entropy()
-
-
-class TeamValueHead(nn.Module):
-    """Team Value Head: `[B, 128] -> [B, 1]` đánh giá lợi ích tập thể từ Global State."""
-
-    def __init__(self, state_encoder: StateEncoder, hidden_dims: tuple[int, ...] = (128, 64)):
-        super().__init__()
-        head_layers: list[nn.Module] = []
-        previous_dim = state_encoder.embed_dim
-        for hidden_dim in hidden_dims:
-            head_layers.append(init_orthogonal(nn.Linear(previous_dim, int(hidden_dim))))
-            head_layers.append(nn.ReLU(inplace=True))
-            previous_dim = int(hidden_dim)
-        head_layers.append(init_orthogonal(nn.Linear(previous_dim, 1), gain=1.0))
-        self.net = nn.Sequential(*head_layers)
-
-    def forward(self, state_features: Tensor) -> Tensor:
-        return self.net(state_features)
-
-
-class IndividualValueHead(nn.Module):
-    """Individual Value Head với gate fusion giữa state (global) và obs (local) features.
-
-    Mỗi agent học một cổng `g = σ(MLP([state, obs])) ∈ [0, 1]` quyết định tỉ lệ đóng góp
-    của hai nguồn vào value:
-        `fused = [g · state_features, (1 - g) · observation_features]`
-    Cho phép critic thích nghi mức độ tin cậy global vs local theo từng agent / tình huống
-    (ví dụ: khi obs bị che khuất nhiều → gate dịch về phía state).
-    """
-
-    def __init__(
-        self,
-        state_encoder: StateEncoder,
-        obs_encoder: ObsEncoder,
-        hidden_dims: tuple[int, ...] = (128, 64),
-    ):
-        super().__init__()
-        head_layers: list[nn.Module] = []
-        previous_dim = state_encoder.embed_dim + obs_encoder.embed_dim
-        for hidden_dim in hidden_dims:
-            head_layers.append(init_orthogonal(nn.Linear(previous_dim, int(hidden_dim))))
-            head_layers.append(nn.ReLU(inplace=True))
-            previous_dim = int(hidden_dim)
-        head_layers.append(init_orthogonal(nn.Linear(previous_dim, 1), gain=1.0))
-        self.net = nn.Sequential(*head_layers)
-
-        # Gate fusion
-        fused_dim = state_encoder.embed_dim + obs_encoder.embed_dim
-        self.gate = nn.Sequential(
-            init_orthogonal(nn.Linear(fused_dim, 64)),
+        self.feature_dimension = int(fused_dimension)
+        self.state_projection = nn.Sequential(
+            init_orthogonal(nn.Linear(fused_dimension, self.output_dimension)),
             nn.ReLU(inplace=True),
-            init_orthogonal(nn.Linear(64, 1), gain=1.0),
         )
 
-    def forward(self, state_features: Tensor, observation_features: Tensor) -> Tensor:
-        num_agents = observation_features.shape[1]
-        broadcast_state = state_features.unsqueeze(1).expand(-1, num_agents, -1)  # [B, N, 128]
+    def encode(self, state_fine_chw: Tensor, state_coarse_chw: Tensor | None = None) -> Tensor:
+        """Trích xuất vector đặc trưng trạng thái toàn cục `[B, feature_dimension]`."""
+        fine_vector = self.fine_encoder(state_fine_chw)  # [B, 64]
+        if self.coarse_encoder is not None:
+            if state_coarse_chw is None:
+                raise ValueError("StateCritic cần `state_coarse_chw [B, 9, 9, 9]` khi `use_coarse_state=True`.")
+            coarse_vector = self.coarse_encoder(state_coarse_chw)  # [B, 32]
+            return torch.cat((fine_vector, coarse_vector), dim=-1)  # [B, 96]
+        return fine_vector  # [B, 64]
 
-        # Gate per-agent (scalar) điều khiển tỉ lệ state vs obs
-        gate = torch.sigmoid(
-            self.gate(torch.cat([broadcast_state, observation_features], dim=-1))
-        )  # [B, N, 1]
-        joint_features = torch.cat(
-            [gate * broadcast_state, (1.0 - gate) * observation_features], dim=-1
-        )  # [B, N, 256]
-
-        return self.net(joint_features)                                          # [B, N, 1]
+    def forward(self, state_fine_chw: Tensor, state_coarse_chw: Tensor | None = None) -> Tensor:
+        """`(state_fine_chw [B, 9, 15, 15], state_coarse_chw [B, 9, 9, 9]) -> state_vector [B, 64]`."""
+        state_features = self.encode(state_fine_chw, state_coarse_chw)
+        return self.state_projection(state_features)  # [B, 64]
 
 
-class DualValueCritic(nn.Module):
-    """Centralized Dual-Value Critic liên kết trực tiếp `StateEncoder` và `ObsEncoder`."""
+class ObservationCritic(nn.Module):
+    """Nhánh trộn `obs_vector [B*N, 64]` + `state_vector` broadcast -> lớp ẩn 64 -> `individual_value [B, N]`."""
 
-    def __init__(
-        self,
-        state_encoder: StateEncoder,
-        obs_encoder: ObsEncoder,
-        hidden_dims: tuple[int, ...] = (128, 64),
-    ):
+    def __init__(self, config: MAPPONetworkConfig, visibility_mask: Tensor, state_feature_dimension: int = 64):
         super().__init__()
-        self.state_encoder = state_encoder
-        self.obs_encoder = obs_encoder
-        self.hidden_dims = tuple(hidden_dims)
+        self.register_buffer("visibility_mask", visibility_mask.clone(), persistent=False)
+        self.nearby_encoder = NearbyEncoder(OBSERVATION_CHANNELS, config.nearby_channels)
+        self.insight_encoder = InsightEncoder(OBSERVATION_CHANNELS, config.insight_channels)
+        fused_channels = config.nearby_channels + config.insight_channels
+        self.fusion_cnn = nn.Sequential(
+            init_orthogonal(nn.Conv2d(fused_channels, 64, kernel_size=3, padding=1)),
+            nn.ReLU(inplace=True),
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+        )
+        combined_dimension = 64 + int(state_feature_dimension)
+        critic_hidden = int(config.critic_hidden_dimension)
+        self.value_head = nn.Sequential(
+            init_orthogonal(nn.Linear(combined_dimension, critic_hidden)),
+            nn.ReLU(inplace=True),
+            init_orthogonal(nn.Linear(critic_hidden, 1), gain=1.0),
+        )
 
-        self.team_head = TeamValueHead(state_encoder, self.hidden_dims)
-        self.individual_head = IndividualValueHead(state_encoder, obs_encoder, self.hidden_dims)
+    def forward(self, obs_chw: Tensor, state_vector: Tensor) -> Tensor:
+        """`(obs_chw [B, N, 7, 13, 13], state_vector [B, 64]) -> individual_value [B, N]`."""
+        batch_size, num_agents = obs_chw.shape[:2]
+        obs_flat = obs_chw.reshape(batch_size * num_agents, *obs_chw.shape[2:])  # [B*N, 7, 13, 13]
+        nearby_features = self.nearby_encoder(obs_flat)
+        insight_features = self.insight_encoder(obs_flat, self.visibility_mask)
+        obs_vector = self.fusion_cnn(torch.cat((nearby_features, insight_features), dim=1))  # [B*N, 64]
+        state_broadcast = (
+            state_vector.unsqueeze(1)
+            .expand(batch_size, num_agents, -1)
+            .reshape(batch_size * num_agents, -1)
+        )  # [B*N, 64]
+        combined_vector = torch.cat((obs_vector, state_broadcast), dim=-1)  # [B*N, 128]
+        return self.value_head(combined_vector).squeeze(-1).reshape(batch_size, num_agents)  # [B, N]
 
-    def forward_features(
-        self, state_features: Tensor, observation_features: Tensor
+
+class MAPPOCritic(nn.Module):
+    """Critic thống nhất `(Obs + State) -> individual_value [B, N]`; `team_value [B]` là trung bình để vẽ log."""
+
+    def __init__(self, config: MAPPONetworkConfig, visibility_mask: Tensor):
+        super().__init__()
+        self.state_critic = StateCritic(config)
+        self.obs_critic = ObservationCritic(
+            config, visibility_mask, state_feature_dimension=self.state_critic.output_dimension
+        )
+
+    def forward(
+        self,
+        obs_chw: Tensor,
+        state_fine_chw: Tensor,
+        state_coarse_chw: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
-        team_values = self.team_head(state_features)
-        individual_values = self.individual_head(state_features, observation_features)
-        return team_values, individual_values
-
-    def forward(self, state_chw: Tensor, observation_chw: Tensor) -> tuple[Tensor, Tensor]:
-        state_features = self.state_encoder(state_chw)
-        observation_features = self.obs_encoder(observation_chw)
-        return self.forward_features(state_features, observation_features)
+        """Trả `(team_value [B], individual_value [B, N])`, với `team_value = individual_value.mean(dim=-1)`."""
+        state_vector = self.state_critic(state_fine_chw, state_coarse_chw)       # [B, 64]
+        individual_value = self.obs_critic(obs_chw, state_vector)                # [B, N]
+        team_value = individual_value.mean(dim=-1)                               # [B]
+        return team_value, individual_value
 
 
 class MAPPOModel(nn.Module):
-    """Tổng hợp MAPPO Baseline v3.0 với duy nhất 1 `ObsEncoder` dùng chung cho Actor và Dual-Value Critic."""
+    """Gói Actor + Unified `MAPPOCritic` (`Obs + State -> Value`) hoàn chỉnh cho MAPPO."""
 
-    def __init__(self, config: MAPPONetworkConfig | None = None):
+    def __init__(self, net_config: MAPPONetworkConfig | None = None):
         super().__init__()
-        self.net_config = config or MAPPONetworkConfig()
-
-        self.obs_encoder = ObsEncoder(
-            in_channels=OBSERVATION_CHANNELS,
-            channels=self.net_config.obs_channels,
-            num_residual_blocks=self.net_config.num_residual_blocks,
-            embed_dim=self.net_config.obs_embed_dim,
-            use_channels_last=self.net_config.use_channels_last,
-            use_visible_mask=self.net_config.use_visible_mask,
-            use_2d_sinusoidal_pe=self.net_config.use_2d_sinusoidal_pe,
-            local_crop_radius=self.net_config.local_crop_radius,
-        )
-        self.state_encoder = StateEncoder(
-            in_channels=STATE_CHANNELS,
-            channels=self.net_config.state_channels,
-            num_residual_blocks=self.net_config.num_residual_blocks,
-            embed_dim=self.net_config.state_embed_dim,
-            use_channels_last=self.net_config.use_channels_last,
-        )
-        self.action_masker = ActionMasker(
-            mask_moves_into_walls=self.net_config.mask_moves_into_walls,
+        self.net_config = net_config or MAPPONetworkConfig()
+        self.action_masker = ActionEffectivenessMask(
+            mask_blocked_moves=self.net_config.mask_blocked_moves,
             mask_empty_attacks=self.net_config.mask_empty_attacks,
         )
+        self.actor = MAPPOActor(self.net_config, self.action_masker)
+        self.critic = MAPPOCritic(self.net_config, self.action_masker.visibility_mask)
 
-        self.actor = Actor(
-            obs_encoder=self.obs_encoder,
-            action_masker=self.action_masker,
-            hidden_dims=self.net_config.actor_hidden_dims,
-            action_embed_dim=self.net_config.action_embed_dim,
-            num_actions=NUM_ACTIONS,
-        )
-        self.critic = DualValueCritic(
-            state_encoder=self.state_encoder,
-            obs_encoder=self.obs_encoder,
-            hidden_dims=self.net_config.critic_hidden_dims,
-        )
+    @property
+    def state_critic(self) -> StateCritic:
+        return self.critic.state_critic
 
-    def optimize_for_training(self, use_compile: bool = True) -> "MAPPOModel":
-        setup_kernel_optimizations()
-        if use_compile and hasattr(torch, "compile") and not hasattr(self.obs_encoder, "_orig_mod"):
-            # Compile encoders & critic heads dùng khi train; giữ nguyên self.actor.obs_encoder cho save_policy().
-            compiled_obs = torch.compile(self.obs_encoder, mode="default")
-            compiled_state = torch.compile(self.state_encoder, mode="default")
-            self.obs_encoder = compiled_obs
-            self.state_encoder = compiled_state
-            self.critic.obs_encoder = compiled_obs
-            self.critic.state_encoder = compiled_state
-            self.critic.team_head = torch.compile(self.critic.team_head, mode="default")
-            self.critic.individual_head = torch.compile(self.critic.individual_head, mode="default")
+    @property
+    def obs_critic(self) -> ObservationCritic:
+        return self.critic.obs_critic
+
+    def optimize_for_training(self) -> "MAPPOModel":
+        if torch.backends.cudnn.is_available():
+            torch.backends.cudnn.benchmark = True
         return self
 
     def parameter_groups(self) -> dict[str, list[nn.Parameter]]:
-        """Tách 3 nhóm tham số rời nhau (`shared`, `actor`, `critic`) để tránh trùng lặp trong optimizer."""
         return {
-            "shared": [
-                parameter for parameter in self.obs_encoder.parameters() if parameter.requires_grad
-            ],
-            "actor": [
-                parameter for parameter in self.actor.head.parameters() if parameter.requires_grad
-            ],
-            "critic": [
-                parameter
-                for module in (self.state_encoder, self.critic.team_head, self.critic.individual_head)
-                for parameter in module.parameters()
-                if parameter.requires_grad
-            ],
+            "actor": [parameter for parameter in self.actor.parameters() if parameter.requires_grad],
+            "state_critic": [parameter for parameter in self.critic.state_critic.parameters() if parameter.requires_grad],
+            "obs_critic": [parameter for parameter in self.critic.obs_critic.parameters() if parameter.requires_grad],
         }
-
-    def act(
-        self,
-        observation_chw: Tensor,
-        action_mask: Tensor | None = None,
-        deterministic: bool = False,
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        if action_mask is None:
-            action_mask = self.action_masker.compute_valid_mask(observation_chw)
-        observation_features = self.obs_encoder(observation_chw)
-        return self.actor.act(
-            observation_features, action_mask=action_mask, deterministic=deterministic
-        )
 
     def act_and_value(
         self,
-        observation_chw: Tensor,
-        state_chw: Tensor,
-        action_mask: Tensor | None = None,
-        deterministic: bool = False,
+        obs_chw: Tensor,
+        state_fine_chw: Tensor,
+        state_coarse_chw: Tensor | None = None,
+        deterministic: bool | Tensor = False,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-        if action_mask is None:
-            action_mask = self.action_masker.compute_valid_mask(observation_chw)
-        observation_features = self.obs_encoder(observation_chw)
-        state_features = self.state_encoder(state_chw)
-        actions, log_probs, _ = self.actor.act(
-            observation_features, action_mask=action_mask, deterministic=deterministic
-        )
-        team_values, individual_values = self.critic.forward_features(
-            state_features, observation_features
-        )
+        """Lấy mẫu hành động `[B, N]` (hỗ trợ `deterministic` toàn cục hoặc theo từng env `[B]`) và trả riêng 2 value."""
+        batch_size, num_agents = obs_chw.shape[:2]
+        obs_flat = obs_chw.reshape(batch_size * num_agents, *obs_chw.shape[2:])  # [B*N, 7, 13, 13]
+        masked_logits_flat, _, _, effective_mask_flat = self.actor.forward_components(obs_flat)
+        distribution = Categorical(logits=masked_logits_flat)
+        if isinstance(deterministic, Tensor):
+            det_mask_flat = (
+                deterministic.to(device=obs_flat.device, dtype=torch.bool)
+                .reshape(batch_size, 1)
+                .expand(batch_size, num_agents)
+                .reshape(-1)
+            )
+            actions_flat = torch.where(det_mask_flat, masked_logits_flat.argmax(dim=-1), distribution.sample())
+        else:
+            actions_flat = masked_logits_flat.argmax(dim=-1) if deterministic else distribution.sample()
+        log_probs_flat = distribution.log_prob(actions_flat)
+
+        team_value, individual_value = self.critic(obs_chw, state_fine_chw, state_coarse_chw)
         return (
-            actions,
-            log_probs,
-            team_values.squeeze(-1),
-            individual_values.squeeze(-1),
-            action_mask,
+            actions_flat.reshape(batch_size, num_agents),
+            log_probs_flat.reshape(batch_size, num_agents),
+            team_value,
+            individual_value,
+            effective_mask_flat.reshape(batch_size, num_agents, NUM_ACTIONS),
         )
 
-    def get_values(self, observation_chw: Tensor, state_chw: Tensor) -> tuple[Tensor, Tensor]:
-        team_values, individual_values = self.critic(state_chw, observation_chw)
-        return team_values.squeeze(-1), individual_values.squeeze(-1)
+    def get_values(
+        self,
+        obs_chw: Tensor,
+        state_fine_chw: Tensor,
+        state_coarse_chw: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Trả riêng `(team_value [B], individual_value [B, N])`; việc trộn thực hiện tại Trainer."""
+        return self.critic(obs_chw, state_fine_chw, state_coarse_chw)
 
     def evaluate_actions(
         self,
-        observation_chw: Tensor,
-        state_chw: Tensor,
+        obs_chw: Tensor,
+        state_fine_chw: Tensor,
+        state_coarse_chw: Tensor | None,
         actions: Tensor,
-        action_mask: Tensor | None = None,
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-        if action_mask is None:
-            action_mask = self.action_masker.compute_valid_mask(observation_chw)
-        observation_features = self.obs_encoder(observation_chw)
-        state_features = self.state_encoder(state_chw)
-        log_probs, entropy = self.actor.evaluate_actions(
-            observation_features, actions, action_mask=action_mask
-        )
-        team_values, individual_values = self.critic.forward_features(
-            state_features, observation_features
-        )
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        """Đánh giá lại hành động trong PPO và trả riêng `(team_value [B], individual_value [B, N])`."""
+        batch_size, num_agents = obs_chw.shape[:2]
+        obs_flat = obs_chw.reshape(batch_size * num_agents, *obs_chw.shape[2:])  # [B*N, 7, 13, 13]
+        masked_logits_flat, raw_logits_flat, validity_logits_flat, _ = self.actor.forward_components(obs_flat)
+        distribution = Categorical(logits=masked_logits_flat)
+        actions_flat = actions.reshape(batch_size * num_agents)
+        log_probs_flat = distribution.log_prob(actions_flat)
+        entropy_flat = distribution.entropy()
+
+        team_value, individual_value = self.critic(obs_chw, state_fine_chw, state_coarse_chw)
         return (
-            log_probs,
-            entropy,
-            team_values.squeeze(-1),
-            individual_values.squeeze(-1),
+            log_probs_flat.reshape(batch_size, num_agents),
+            entropy_flat.reshape(batch_size, num_agents),
+            raw_logits_flat.reshape(batch_size, num_agents, NUM_ACTIONS),
+            validity_logits_flat.reshape(batch_size, num_agents, NUM_ACTIONS),
+            team_value,
+            individual_value,
         )
 
 
 def save_policy(model: MAPPOModel, path: str) -> str:
-    """Xuất `model.actor` sang TorchScript phi tập trung `float32 (N, 13, 13, 7) -> (N, 21)`."""
-    assert not hasattr(model.actor.obs_encoder, "_orig_mod"), (
-        "actor.obs_encoder không được là bản compiled — kiểm tra lại optimize_for_training()."
-    )
+    """Xuất riêng `Actor` (kèm `ValidityPredictor`) sang TorchScript: `obs float32 (N,13,13,7) -> logits (N,21)`."""
     was_training = model.training
     model.actor.cpu().eval()
-    with torch.no_grad():
-        traced = torch.jit.trace(
-            model.actor,
-            torch.zeros(2, OBSERVATION_SIZE, OBSERVATION_SIZE, OBSERVATION_CHANNELS),
-        )
-    torch.jit.save(traced, path)
-    model.to(DEVICE)
-    model.train(was_training)
+    try:
+        with torch.no_grad():
+            traced = torch.jit.trace(
+                model.actor,
+                torch.zeros(2, OBSERVATION_SIZE, OBSERVATION_SIZE, OBSERVATION_CHANNELS),
+            )
+            torch.jit.save(traced, path)
+    finally:
+        model.to(DEVICE)
+        model.train(was_training)
     return path

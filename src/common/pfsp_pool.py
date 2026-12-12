@@ -405,7 +405,14 @@ class PFSPPool:
     TUYỆT ĐỐI KHÔNG chứa Staff Base Policy; chỉ gồm tập Heuristic Policies tĩnh và các snapshot lịch sử của Actor.
     """
 
-    def __init__(self, seed: int, max_snapshots: int = 8, heuristic_miss_rate: float = 0.0):
+    def __init__(
+        self,
+        seed: int,
+        max_snapshots: int = 8,
+        heuristic_miss_rate: float = 0.0,
+        performance_ema_alpha: float = 0.46,
+        snapshot_replace_performance_threshold: float = 0.7,
+    ):
         self.rng = np.random.default_rng(seed + 900)
         # Tập đối thủ heuristic tĩnh (không bao giờ bị thay thế bởi snapshot)
         self.heuristics: dict[str, Policy] = {
@@ -422,22 +429,49 @@ class PFSPPool:
         self._tactical_names: list[str] = [k for k in self._heuristic_names if k != "random"]
 
         self.max_snapshots = max_snapshots
+        self.performance_ema_alpha = float(min(1.0, max(1e-3, performance_ema_alpha)))
+        self.snapshot_replace_performance_threshold = float(snapshot_replace_performance_threshold)
         self.snapshots: dict[int, Policy] = {}
         self.performance: dict[int, float] = {}
+        self.snapshot_deterministic_prob: dict[int, float] = {}
+        self.snapshot_created_iteration: dict[int, int] = {}
+        # Chỉ số ẩn phản ánh Win_EMA thực (không bị discount theo hit_rate);
+        # heuristic_performance (win_ema công khai) = heuristic_raw_performance * hit_rate.
+        self.heuristic_raw_performance: dict[str, float] = {name: 0.5 for name in self._tactical_names}
+        self.heuristic_performance: dict[str, float] = {}
         self._next_id = 0
 
         # Hàng đợi phân bổ số lượng heuristic theo cửa sổ và tỉ lệ đánh trượt hiện tại
         self._heuristic_schedule: list[int] = []
         self._schedule_sig: tuple[int, int, int] | None = None
         self.heuristic_miss_rate: float = float(min(1.0, max(0.0, heuristic_miss_rate)))
+        self.heuristic_progress_hit_rate: float = float(min(1.0, max(0.0, 1.0 - self.heuristic_miss_rate)))
+        self._sync_heuristic_miss_rates()
+
+    def get_heuristic_hit_rate(self, name: str) -> float:
+        """Hit rate từng heuristic bị chặn trên theo tiến độ `progress` (tăng 0.2 -> 1.0 rồi giữ ổn định ở 1.0)."""
+        del name
+        return float(min(1.0, max(0.0, self.heuristic_progress_hit_rate)))
+
+    def get_heuristic_miss_rate(self, name: str) -> float:
+        """Miss rate của heuristic = 1 - hit_rate."""
+        return float(1.0 - self.get_heuristic_hit_rate(name))
+
+    def _sync_heuristic_miss_rates(self) -> None:
+        """Đồng bộ `miss_rate` và chỉ số `heuristic_performance` (`win_ema = raw_performance * hit_rate`)."""
+        for name in self._tactical_names:
+            hit_rate = self.get_heuristic_hit_rate(name)
+            self.heuristic_performance[name] = float(self.heuristic_raw_performance[name] * hit_rate)
+            pol = self.heuristics.get(name)
+            if isinstance(pol, ScriptedTacticalPolicy):
+                pol.miss_rate = float(1.0 - hit_rate)
 
     def set_heuristic_miss_rate(self, miss_rate: float) -> None:
-        """Cập nhật tỉ lệ đánh trượt cho toàn bộ ScriptedTacticalPolicy trong pool."""
+        """Cập nhật ngưỡng nền progress cho hit rate của toàn bộ ScriptedTacticalPolicy trong pool."""
         rate = float(min(1.0, max(0.0, miss_rate)))
         self.heuristic_miss_rate = rate
-        for pol in self.heuristics.values():
-            if isinstance(pol, ScriptedTacticalPolicy):
-                pol.miss_rate = rate
+        self.heuristic_progress_hit_rate = 1.0 - rate
+        self._sync_heuristic_miss_rates()
 
     @property
     def count(self) -> int:
@@ -449,11 +483,29 @@ class PFSPPool:
             return False
         return min(self.performance.values()) >= 0.9
 
-    def add_snapshot(self, actor_module: nn.Module) -> None:
+    def can_accept_snapshot(self) -> bool:
+        """Chỉ cho phép thay thế khi pool chưa đầy hoặc có ít nhất 1 snapshot vượt ngưỡng 0.7 (det 100%)."""
+        if self.count < self.max_snapshots:
+            return True
+        if not self.performance:
+            return False
+        return max(self.performance.values()) >= self.snapshot_replace_performance_threshold
+
+    def add_snapshot(
+        self,
+        actor_module: nn.Module,
+        force: bool = False,
+        current_iteration: int = 0,
+    ) -> bool:
+        if not force and not self.can_accept_snapshot():
+            return False
+
         if self.count >= self.max_snapshots and self.snapshots:
             rm_id = max(self.snapshots.keys(), key=lambda k: self.performance.get(k, 0.5))
             self.snapshots.pop(rm_id, None)
             self.performance.pop(rm_id, None)
+            self.snapshot_deterministic_prob.pop(rm_id, None)
+            self.snapshot_created_iteration.pop(rm_id, None)
 
         snap_id = self._next_id
         self._next_id += 1
@@ -463,53 +515,106 @@ class PFSPPool:
 
         self.snapshots[snap_id] = TorchPolicy(snap_actor, device=DEVICE, deterministic=False)
         self.performance[snap_id] = 0.5
+        self.snapshot_deterministic_prob[snap_id] = 0.0
+        self.snapshot_created_iteration[snap_id] = int(current_iteration)
+        return True
+
+    def prune_snapshots(
+        self,
+        current_iteration: int,
+        max_lifetime_iterations: int = 80,
+        evict_performance_threshold: float = 0.9,
+    ) -> list[tuple[int, str]]:
+        """Thay máu định kỳ: loại bỏ snapshot quá tuổi (`age >= 80` iter) hoặc vượt ngưỡng tiêu hủy (`perf >= 0.9`)."""
+        removed: list[tuple[int, str]] = []
+        for snap_id in list(self.snapshots.keys()):
+            perf = float(self.performance.get(snap_id, 0.5))
+            age = int(current_iteration) - int(self.snapshot_created_iteration.get(snap_id, current_iteration))
+            reason = None
+            if perf >= float(evict_performance_threshold):
+                reason = f"perf={perf:.3f}>={evict_performance_threshold:.2f}"
+            elif age >= int(max_lifetime_iterations):
+                reason = f"age={age}>={max_lifetime_iterations}"
+            if reason is not None:
+                self.snapshots.pop(snap_id, None)
+                self.performance.pop(snap_id, None)
+                self.snapshot_deterministic_prob.pop(snap_id, None)
+                self.snapshot_created_iteration.pop(snap_id, None)
+                removed.append((snap_id, reason))
+        return removed
+
+    def get_snapshot_deterministic_probability(self, snap_id: int) -> float:
+        """Lấy xác suất tất định đơn điệu không giảm (0.5 -> 0.0, ngưỡng thay thế 0.7 -> 1.0) cho snapshot."""
+        perf = float(self.performance.get(snap_id, 0.5))
+        det_span = max(1e-6, self.snapshot_replace_performance_threshold - 0.5)
+        candidate = float(np.clip((perf - 0.5) / det_span, 0.0, 1.0))
+        prev = float(self.snapshot_deterministic_prob.get(snap_id, 0.0))
+        updated = max(prev, candidate)
+        if snap_id in self.snapshots:
+            self.snapshot_deterministic_prob[snap_id] = updated
+        return updated
 
     @staticmethod
     def compute_heuristic_miss_rate(
         progress: float,
         warmup_frac: float,
-        full_hit_frac: float = 0.80,
+        full_hit_frac: float = 0.60,
+        hit_rate_start: float = 0.2,
     ) -> float:
         """Tính tỉ lệ đánh trượt của Heuristic Policy theo thời gian:
-        - `progress <= warmup_frac`: `1.0` (0% chủ ý đánh trúng).
-        - `warmup_frac < progress < full_hit_frac`: giảm tuyến tính từ `1.0 -> 0.0` (tăng tỉ lệ đánh trúng 0% -> 100%).
+        - `progress <= warmup_frac`: `1.0 - hit_rate_start` (mặc định `0.8`, ứng với hit rate khởi đầu `0.2`).
+        - `warmup_frac < progress < full_hit_frac`: giảm tuyến tính về `0.0` (tăng hit rate từ `0.2` lên `1.0`).
         - `progress >= full_hit_frac`: giữ cố định `0.0` (100% đánh trúng, không bao giờ trượt).
         """
         p = float(progress)
         w = float(warmup_frac)
         f = float(full_hit_frac)
+        max_miss = float(min(1.0, max(0.0, 1.0 - float(hit_rate_start))))
         if p <= w:
-            return 1.0
+            return max_miss
         if p >= f or f <= w:
             return 0.0
         ratio = (p - w) / (f - w)
-        return float(max(0.0, min(1.0, 1.0 - ratio)))
+        return float(max(0.0, min(max_miss, max_miss * (1.0 - ratio))))
 
-    def sample_tactical_heuristic(self, heuristic_miss: float | None = None) -> tuple[str, Policy]:
-        """Lấy mẫu ngẫu nhiên một đối thủ Tactical Heuristic (TUYỆT ĐỐI không lấy `random`)."""
-        if heuristic_miss is not None:
-            self.set_heuristic_miss_rate(heuristic_miss)
-        idx = int(self.rng.integers(0, len(self._tactical_names)))
+    def _sample_prioritized_tactical(self) -> tuple[str, Policy]:
+        """Lấy mẫu tactical heuristic theo trọng số nghịch đảo `heuristic_performance` (khó thắng ra sân nhiều hơn)."""
+        perfs = np.array([self.heuristic_performance.get(n, 0.5) for n in self._tactical_names], dtype=np.float64)
+        weights = 1.0 / (perfs + 1e-2)
+        probs = weights / weights.sum()
+        idx = int(self.rng.choice(len(self._tactical_names), p=probs))
         name = self._tactical_names[idx]
         return name, self.heuristics[name]
+
+    def sample_tactical_heuristic(self, heuristic_miss: float | None = None) -> tuple[str, Policy]:
+        """Lấy mẫu một đối thủ Tactical Heuristic ưu tiên đối thủ ít thắng nhất (TUYỆT ĐỐI không lấy `random`)."""
+        if heuristic_miss is not None:
+            self.set_heuristic_miss_rate(heuristic_miss)
+        return self._sample_prioritized_tactical()
 
     def sample_episode_opponent(
         self,
         warmup_only: bool = False,
-        heuristic_prob: float = 0.25,
         heuristic_miss: float | None = None,
+        heuristic_ratio: float = 0.35,
     ) -> tuple[int | str, Policy]:
-        """Lấy mẫu 1 đối thủ cho episode mới:
+        """Lấy mẫu 1 đối thủ theo tỉ lệ tách biệt giữa Tactical Heuristic (`heuristic_ratio`) và Self-Play Snapshot (`1 - heuristic_ratio`):
         - Trong warmup (`warmup_only=True`): chỉ dùng `RandomPolicy`.
-        - Sau warmup (`warmup_only=False`): KHÔNG BAO GIỜ dùng `RandomPolicy`;
-          trộn đều Tactical Heuristic (theo `heuristic_prob`) và PFSP Self-Play snapshots.
+        - Khi chưa có snapshot (`self.count == 0`): chọn Tactical Heuristic theo trọng số nghịch đảo PFSP.
+        - Khi đã có snapshot: rút Heuristic với xác suất `heuristic_ratio` (mặc định 35%), còn lại rút Snapshot (`65%`);
+          bên trong mỗi nhóm vẫn ưu tiên PFSP `1 / (performance + 1e-2)`.
         """
         if warmup_only:
             return "random", self.heuristics["random"]
         if heuristic_miss is not None:
             self.set_heuristic_miss_rate(heuristic_miss)
-        if self.count == 0 or float(self.rng.random()) < float(min(1.0, max(0.0, heuristic_prob))):
-            return self.sample_tactical_heuristic()
+
+        if self.count == 0:
+            return self._sample_prioritized_tactical()
+
+        clamped_ratio = float(min(1.0, max(0.0, heuristic_ratio)))
+        if float(self.rng.random()) < clamped_ratio:
+            return self._sample_prioritized_tactical()
         return self.sample_selfplay()
 
     def sample_heuristic(self, random_prob: float = 0.0, heuristic_miss: float | None = None) -> tuple[str, Policy]:
@@ -519,9 +624,7 @@ class PFSPPool:
         p = float(min(1.0, max(0.0, random_prob)))
         if not self._tactical_names or p >= 1.0 or (p > 0.0 and float(self.rng.random()) < p):
             return "random", self.heuristics["random"]
-        idx = int(self.rng.integers(0, len(self._tactical_names)))
-        name = self._tactical_names[idx]
-        return name, self.heuristics[name]
+        return self._sample_prioritized_tactical()
 
     def sample_selfplay(self) -> tuple[int, Policy]:
         """Lấy mẫu một đối thủ self-play theo trọng số ưu tiên nghịch đảo `performance`."""
@@ -611,26 +714,86 @@ class PFSPPool:
         eps = 1.0 / max(1, int(team_size))
         return float((kill_rate + eps) / (kill_rate + death_rate + 2.0 * eps))
 
+    @staticmethod
+    def compute_win_ema_update(
+        kills: int,
+        deaths: int,
+        base_alpha: float,
+        winner: str | None = None,
+        kd_boost_scale: float = 0.8,
+        max_alpha: float = 0.75,
+    ) -> tuple[float, float]:
+        """Tính `(outcome_target, effective_alpha)` dựa trên KDR + thắng/thua cuối trận để cập nhật PFSP.
+
+        Với `base_alpha=0.46, kd_boost_scale=0.8, max_alpha=0.75`:
+        - Trận giằng co (`K=0.95, D=0.90`): tốn ~3 episode liên tiếp để đẩy `0.5 -> 0.9` (`0.9255`).
+        - Trận thắng cách biệt/áp đảo (`K=81, D=0`): đẩy vượt `0.9` chỉ sau 2 episode (`0.9688`).
+        """
+        clean_kills = max(0, int(kills))
+        clean_deaths = max(0, int(deaths))
+        kdr_score = float(clean_kills) / float(clean_kills + clean_deaths + 1e-5)
+
+        if winner == "red" or (winner is None and clean_kills > clean_deaths):
+            win_target = 1.0
+        elif winner == "blue" or (winner is None and clean_kills < clean_deaths):
+            win_target = 0.0
+        else:
+            win_target = kdr_score if (clean_kills + clean_deaths) > 0 else 0.5
+
+        kdr_margin = abs(2.0 * kdr_score - 1.0)
+        effective_alpha = float(
+            min(max_alpha, max(1e-3, float(base_alpha) * (1.0 + float(kd_boost_scale) * kdr_margin)))
+        )
+        return win_target, effective_alpha
+
     def update_outcome(
         self,
         opp_snap: int | str | None,
-        start_kills: int,
-        start_deaths: int,
-        end_kills: int,
-        end_deaths: int,
+        start_kills: int = 0,
+        start_deaths: int = 0,
+        end_kills: int = 0,
+        end_deaths: int = 0,
         team_size: int = 81,
+        winner: str | None = None,
     ) -> None:
-        if opp_snap is None or opp_snap not in self.performance:
+        if opp_snap is None:
             return
-        score = self.compute_performance(start_kills, start_deaths, end_kills, end_deaths, team_size=team_size)
-        if score is None:
-            return
-        alpha = 0.15
-        self.performance[opp_snap] = alpha * score + (1.0 - alpha) * self.performance[opp_snap]
+        kills = max(0, int(end_kills) - int(start_kills))
+        deaths = max(0, int(end_deaths) - int(start_deaths))
+        win_target, effective_alpha = self.compute_win_ema_update(
+            kills=kills,
+            deaths=deaths,
+            base_alpha=self.performance_ema_alpha,
+            winner=winner,
+        )
+        if opp_snap in self.performance:
+            new_perf = effective_alpha * win_target + (1.0 - effective_alpha) * self.performance[opp_snap]
+            self.performance[opp_snap] = new_perf
+            # Chỉ số deterministic chỉ tăng, tuyệt đối không giảm khi hiệu năng biến động xuống lại
+            det_span = max(1e-6, self.snapshot_replace_performance_threshold - 0.5)
+            candidate_det = float(np.clip((new_perf - 0.5) / det_span, 0.0, 1.0))
+            self.snapshot_deterministic_prob[opp_snap] = max(
+                float(self.snapshot_deterministic_prob.get(opp_snap, 0.0)), candidate_det
+            )
+        elif opp_snap in self.heuristic_raw_performance:
+            self.heuristic_raw_performance[opp_snap] = (
+                effective_alpha * win_target + (1.0 - effective_alpha) * self.heuristic_raw_performance[opp_snap]
+            )
+            hit_rate = self.get_heuristic_hit_rate(opp_snap)
+            self.heuristic_performance[opp_snap] = float(self.heuristic_raw_performance[opp_snap] * hit_rate)
+            pol = self.heuristics.get(opp_snap)
+            if isinstance(pol, ScriptedTacticalPolicy):
+                pol.miss_rate = float(1.0 - hit_rate)
 
     def summary_dict(self) -> dict:
         return {
             "num_snapshots": self.count,
             "heuristics": list(self._heuristic_names),
             "performance": {k: round(v, 3) for k, v in self.performance.items()},
+            "snapshot_deterministic_prob": {k: round(v, 3) for k, v in self.snapshot_deterministic_prob.items()},
+            "heuristic_raw_performance": {k: round(v, 3) for k, v in self.heuristic_raw_performance.items()},
+            "heuristic_performance": {k: round(v, 3) for k, v in self.heuristic_performance.items()},
+            "heuristic_miss_rates": {
+                name: round(self.get_heuristic_miss_rate(name), 3) for name in self._tactical_names
+            },
         }

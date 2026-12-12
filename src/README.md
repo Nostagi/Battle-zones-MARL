@@ -5,7 +5,7 @@ Thư mục `src/` là **nguồn sự thật (source of truth)** được tổ ch
 > [!IMPORTANT]
 > - **Mỗi thuật toán trong `src/algorithms/<algo>/`** chỉ gồm đúng 4 module đặc trưng: `config.py`, `net.py`, `trainer.py`, `train_loop.py`.
 > - **Các biến thể Buffer** (như `RolloutBuffer`, `ReplayBuffer`, ...) nằm tại `src/common/buffers/` để từng thuật toán tự ráp buffer phù hợp.
-> - **Hạ tầng bất biến** (`utils.py`, `pfsp_pool.py`, `reward_shaper.py`, `multi_env.py`) nằm trong `src/common/`.
+> - **Hạ tầng bất biến** (`utils.py` khớp mục 2 notebook, không chỉnh sửa) và các module dùng chung (`custom_utils.py`, `pfsp_pool.py`, `reward_shaper.py`, `multi_env.py`) nằm trong `src/common/`.
 
 ---
 
@@ -15,14 +15,14 @@ Thứ tự định nghĩa trong notebook (bắt buộc giữ vì các cell chạ
 
 | File `src/` | Notebook | Nội dung |
 |---|---|---|
-| `algorithms/mappo/net.py` | `## 5` (cell 11) | `ALG_NAME`, `ALG_FAMILY`, `MAPPOActor`, `CentralCritic`, `MAPPO`, `save_policy` |
-| `common/reward_shaper.py` *(chỉ `RewardShaperConfig`)* + `algorithms/mappo/config.py` | `6.A` (cell 14) | `RewardShaperConfig`, `MAPPOConfig`, `MAPPO_CFG` |
+| `algorithms/mappo/net.py` / `algorithms/matrpo/net.py` | `## 5` (cell 11) | `MAPPOActor`, `MAPPOCritic`, `MAPPOModel` / `MATRPOActor`, `MATRPOCritic`, `MATRPOModel`, `save_policy` |
+| `common/reward_shaper.py` *(chỉ `RewardShaperConfig`)* + `algorithms/<algo>/config.py` | `6.A` (cell 14) | `RewardShaperConfig`, `MAPPOConfig` / `MATRPOConfig` |
 | `common/pfsp_pool.py` | `6.B` (cell 16) | `ScriptedTacticalPolicy`, `PFSPPool` |
 | `common/buffers/base.py` + `rollout_buffer.py` *(+ `replay_buffer.py`, `mixed_buffer.py` cho QMIX)* | `6.C` (cell 18) | `BaseBuffer`, `RolloutBuffer`, `ReplayBuffer`, `MixedBuffer` |
-| `algorithms/mappo/trainer.py` | `6.D` (cell 20) | `MAPPOTrainer` |
+| `algorithms/mappo/trainer.py` / `algorithms/matrpo/trainer.py` | `6.D` (cell 20) | `MAPPOTrainer` / `MATRPOTrainer` (CG + FVP + Line Search) |
 | `common/reward_shaper.py` *(trừ `RewardShaperConfig`)* | `6.E` (cell 22) | `PreActionContext`, `PostActionContext`, `RewardShaper` |
-| `common/multi_env.py` | `6.F` (cell 24) | `downsample_state`, `EnvBatch`, `MultiEnv` |
-| `algorithms/mappo/train_loop.py` | `6.G` (cell 26) | `train_one_setting` |
+| `common/custom_utils.py` + `common/multi_env.py` | `6.F` (cell 24) | `stack_obs_into`, `act_policy_batch`, `downsample_state`, `preprocess_dual_state`, `EnvBatch`, `MultiEnv` |
+| `algorithms/mappo/train_loop.py` / `algorithms/matrpo/train_loop.py` | `6.G` (cell 26) | `train_one_setting` |
 
 Sơ đồ tương tác
 
@@ -52,7 +52,7 @@ flowchart LR
 
 ## 2. Hợp đồng bên ngoài `src/`
 
-1. **Mục 2 của Notebook (`Imports & Utilities`)**: Cung cấp `DEVICE`, `seed_everything`, `Policy`, `RandomPolicy`, `TorchPolicy`, `load_policy`, `team_names`, `stack_obs` (bản mở rộng trong `src/common/utils.py` có thêm `TorchPolicy.act_batch`, `stack_obs_into`, `downsample_state` để chạy trực tiếp gói `src`).
+1. **Mục 2 của Notebook (`Imports & Utilities`)**: Khớp hoàn toàn với `src/common/utils.py` (tệp bất biến ngoài `## 5` và `## 6`: `DEVICE`, `seed_everything`, `Policy`, `RandomPolicy`, `TorchPolicy`, `load_policy`, `team_names`, `stack_obs`). Mọi tiện ích mở rộng (`stack_obs_into`, `act_policy_batch`, `downsample_state`, `preprocess_dual_state`) đặt tại `src/common/custom_utils.py` và được đồng bộ trực tiếp vào mục `6.F` của notebook.
 2. **Mục 3 (`Official Evaluation`, CẤM SỬA)**: `EVAL_SEED = 2026_12_16`, `run_episode`, `evaluate`, `fmt`. Mọi policy xuất ra TorchScript từ `save_policy` phải nhận duy nhất `obs` `float32 (N, 13, 13, 7)` và trả về `logits` `float32 (N, 21)` hữu hạn.
 3. **Mục 7–10 của Notebook**: Gọi `train_one_setting(setting, seed, budget_seconds)` trả về `(model, history, episodes)`, trong đó mỗi phần tử `history` có các khóa `iter, env_steps, minutes, episodes, snapshots, loss, actor_loss, critic_loss, entropy, win, death_pct`.
 

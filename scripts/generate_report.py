@@ -21,7 +21,7 @@ VERSION_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[_-](.*))?$", re.IG
 
 @dataclass(frozen=True)
 class CheckpointEntry:
-    """Thông tin tổng hợp của một phiên bản thuật toán mới nhất."""
+    """Thông tin tổng hợp của một phiên bản checkpoint thuộc một phân loại thuật toán."""
 
     algo_dir: str
     algorithm: str
@@ -35,6 +35,17 @@ class CheckpointEntry:
     hard_base: dict | None
     transfer_base: dict | None
     easy_base: dict | None
+
+
+@dataclass(frozen=True)
+class CategoryReport:
+    """Bảng xếp hạng đầy đủ các phiên bản của một phân loại thuật toán."""
+
+    algo_dir: str
+    display_name: str
+    family: str
+    best: CheckpointEntry
+    ranked_versions: list[CheckpointEntry]
 
 
 def parse_version_key(version_name: str) -> tuple[int, int, int, int, str, str]:
@@ -129,8 +140,70 @@ def format_cell(row: dict | None) -> str:
     return win_str
 
 
-def collect_latest_checkpoints() -> list[CheckpointEntry]:
-    """Kiểm định toàn bộ report/checkpoint/ và lấy version mới nhất của mỗi thuật toán."""
+def build_checkpoint_entry(
+    algo_dir: Path,
+    version_dir: Path,
+    data: dict,
+    json_path: Path,
+) -> CheckpointEntry:
+    """Tạo CheckpointEntry từ dữ liệu JSON và tài nguyên đi kèm của một phiên bản."""
+    pngs = sorted(version_dir.glob("*.png"))
+    log_file = version_dir / "run_log.md"
+    rows = data["rows"]
+    return CheckpointEntry(
+        algo_dir=algo_dir.name,
+        algorithm=str(data.get("algorithm") or algo_dir.name).upper(),
+        family=str(data.get("family") or "unknown"),
+        version=version_dir.name,
+        spec_version=str(data.get("spec_version") or "—"),
+        training_seconds=float(data["training_seconds"]),
+        json_rel=json_path.relative_to(REPORT_DIR).as_posix(),
+        curves_rel=pngs[0].relative_to(REPORT_DIR).as_posix() if pngs else None,
+        log_rel=log_file.relative_to(REPORT_DIR).as_posix() if log_file.is_file() else None,
+        hard_base=find_row(rows, "hard_to_hard", "base_policy"),
+        transfer_base=find_row(rows, "easy_to_hard", "base_policy"),
+        easy_base=find_row(rows, "easy_to_easy", "base_policy"),
+    )
+
+
+def sort_entries_by_performance(entries: list[CheckpointEntry]) -> list[CheckpointEntry]:
+    """Sắp xếp danh sách checkpoint từ cao xuống thấp theo hiệu năng đối đầu base_policy."""
+    # Sắp xếp phụ theo phiên bản giảm dần và tên phân loại tăng dần trước khi sort ổn định theo điểm.
+    ordered = sorted(entries, key=lambda e: parse_version_key(e.version), reverse=True)
+    ordered.sort(key=lambda e: e.algo_dir.lower())
+    ordered.sort(
+        key=lambda e: (
+            -win_sort_value(e.hard_base),
+            -kd_sort_value(e.hard_base),
+            -win_sort_value(e.transfer_base),
+            -kd_sort_value(e.transfer_base),
+            -win_sort_value(e.easy_base),
+            -kd_sort_value(e.easy_base),
+        )
+    )
+    return ordered
+
+
+def format_resources(entry: CheckpointEntry) -> str:
+    """Định dạng danh sách liên kết tài nguyên (JSON, Curves, Log) của một phiên bản."""
+    resources = [f"[JSON](./{entry.json_rel})"]
+    if entry.curves_rel:
+        resources.append(f"[Curves](./{entry.curves_rel})")
+    if entry.log_rel:
+        resources.append(f"[Log](./{entry.log_rel})")
+    return " · ".join(resources)
+
+
+def format_variant_spec(entry: CheckpointEntry) -> str:
+    """Định dạng tên thuật toán/biến thể và spec_version cho bảng chi tiết từng phân loại."""
+    algo_tag = f"`{entry.algorithm.lower()}`"
+    if entry.spec_version != "—":
+        return f"{algo_tag} · `{entry.spec_version}`"
+    return algo_tag
+
+
+def collect_category_reports() -> list[CategoryReport]:
+    """Kiểm định toàn bộ report/checkpoint/ và tổng hợp bảng xếp hạng cho từng phân loại."""
     if not CHECKPOINT_DIR.is_dir():
         raise ValueError(f"[MISSING DIR] Không tìm thấy thư mục: {CHECKPOINT_DIR}")
 
@@ -143,7 +216,7 @@ def collect_latest_checkpoints() -> list[CheckpointEntry]:
     if not algo_dirs:
         raise ValueError("[EMPTY CHECKPOINT] Không có thư mục thuật toán nào trong report/checkpoint/.")
 
-    entries: list[CheckpointEntry] = []
+    categories: list[CategoryReport] = []
     for algo_dir in algo_dirs:
         version_dirs = sorted(
             (p for p in algo_dir.iterdir() if p.is_dir()),
@@ -156,49 +229,33 @@ def collect_latest_checkpoints() -> list[CheckpointEntry]:
             )
 
         # Kiểm định mọi phiên bản để CI bắt lỗi ngay cả trên các bản lưu trước đó.
-        parsed_versions: list[tuple[Path, dict, Path]] = []
+        version_entries: list[CheckpointEntry] = []
         for v_dir in version_dirs:
             json_path = find_single_results_json(v_dir)
             data = validate_and_load_json(json_path)
-            parsed_versions.append((v_dir, data, json_path))
+            version_entries.append(build_checkpoint_entry(algo_dir, v_dir, data, json_path))
 
-        latest_dir, latest_data, latest_json = parsed_versions[-1]
-        pngs = sorted(latest_dir.glob("*.png"))
-        log_file = latest_dir / "run_log.md"
-        rows = latest_data["rows"]
-
-        entries.append(
-            CheckpointEntry(
+        ranked_versions = sort_entries_by_performance(version_entries)
+        best = ranked_versions[0]
+        categories.append(
+            CategoryReport(
                 algo_dir=algo_dir.name,
-                algorithm=str(latest_data.get("algorithm") or algo_dir.name).upper(),
-                family=str(latest_data.get("family") or "unknown"),
-                version=latest_dir.name,
-                spec_version=str(latest_data.get("spec_version") or "—"),
-                training_seconds=float(latest_data["training_seconds"]),
-                json_rel=latest_json.relative_to(REPORT_DIR).as_posix(),
-                curves_rel=pngs[0].relative_to(REPORT_DIR).as_posix() if pngs else None,
-                log_rel=log_file.relative_to(REPORT_DIR).as_posix() if log_file.is_file() else None,
-                hard_base=find_row(rows, "hard_to_hard", "base_policy"),
-                transfer_base=find_row(rows, "easy_to_hard", "base_policy"),
-                easy_base=find_row(rows, "easy_to_easy", "base_policy"),
+                display_name=algo_dir.name.upper(),
+                family=best.family,
+                best=best,
+                ranked_versions=ranked_versions,
             )
         )
 
-    entries.sort(
-        key=lambda e: (
-            -win_sort_value(e.hard_base),
-            -kd_sort_value(e.hard_base),
-            -win_sort_value(e.transfer_base),
-            -kd_sort_value(e.transfer_base),
-            -win_sort_value(e.easy_base),
-            -kd_sort_value(e.easy_base),
-            e.algorithm,
-        )
-    )
-    return entries
+    best_order = {
+        entry.algo_dir: idx
+        for idx, entry in enumerate(sort_entries_by_performance([c.best for c in categories]))
+    }
+    categories.sort(key=lambda c: best_order[c.algo_dir])
+    return categories
 
 
-def render_readme(entries: list[CheckpointEntry]) -> str:
+def render_readme(categories: list[CategoryReport]) -> str:
     """Kết xuất nội dung Markdown cho report/README.md."""
     lines = [
         "# Báo cáo Tổng hợp Checkpoint & Bảng Xếp hạng Thuật toán",
@@ -206,35 +263,55 @@ def render_readme(entries: list[CheckpointEntry]) -> str:
         "> **Tệp được tạo tự động bởi CI** thông qua [`scripts/generate_report.py`](../scripts/generate_report.py). "
         "Không chỉnh sửa trực tiếp tệp này; xem quy ước cập nhật tại [`report/ai-guides.md`](./ai-guides.md).",
         "",
-        "## Bảng Xếp hạng Phiên bản Mới nhất (Đối đầu `base_policy`, ưu tiên `hard_to_hard` → `easy_to_hard` → `easy_to_easy` ↓)",
+        "## Leaderboard Toàn bộ Phân loại Thuật toán (Đại diện Version Tốt nhất)",
         "",
-        "| Hạng | Thuật toán | Họ | Version mới nhất | `hard_to_hard` (vs Base) | `easy_to_hard` (vs Base) | `easy_to_easy` (vs Base) | Train (phút) | Tài nguyên |",
+        "> Lấy phiên bản có thành tích cao nhất làm đại diện cho mỗi phân loại trong `report/checkpoint/` "
+        "(đối đầu `base_policy`, ưu tiên `hard_to_hard` → `easy_to_hard` → `easy_to_easy` ↓).",
+        "",
+        "| Hạng | Phân loại | Họ | Version tốt nhất | `hard_to_hard` (vs Base) | `easy_to_hard` (vs Base) | `easy_to_easy` (vs Base) | Train (phút) | Tài nguyên |",
         "| :---: | :--- | :--- | :--- | :--- | :--- | :--- | ---: | :--- |",
     ]
 
-    for rank, entry in enumerate(entries, start=1):
-        version_link = f"[`{entry.version}`](./checkpoint/{entry.algo_dir}/{entry.version}/)"
-        resources = [f"[JSON](./{entry.json_rel})"]
-        if entry.curves_rel:
-            resources.append(f"[Curves](./{entry.curves_rel})")
-        if entry.log_rel:
-            resources.append(f"[Log](./{entry.log_rel})")
-        res_str = " · ".join(resources)
+    for rank, cat in enumerate(categories, start=1):
+        best = cat.best
+        version_link = f"[`{best.version}`](./checkpoint/{best.algo_dir}/{best.version}/)"
+        if best.algorithm.lower() != cat.algo_dir.lower():
+            version_link = f"{version_link} (`{best.algorithm.lower()}`)"
 
         lines.append(
-            f"| {rank} | **{entry.algorithm}** | `{entry.family}` | {version_link} "
-            f"| {format_cell(entry.hard_base)} | {format_cell(entry.transfer_base)} "
-            f"| {format_cell(entry.easy_base)} "
-            f"| {entry.training_seconds / 60:.1f} | {res_str} |"
+            f"| {rank} | **{cat.display_name}** | `{cat.family}` | {version_link} "
+            f"| {format_cell(best.hard_base)} | {format_cell(best.transfer_base)} "
+            f"| {format_cell(best.easy_base)} "
+            f"| {best.training_seconds / 60:.1f} | {format_resources(best)} |"
         )
+
+    for cat in categories:
+        lines.extend(
+            [
+                "",
+                f"## Bảng Xếp hạng {cat.display_name} (`{cat.family}` — {len(cat.ranked_versions)} phiên bản)",
+                "",
+                "| Hạng | Version | Biến thể / Spec | `hard_to_hard` (vs Base) | `easy_to_hard` (vs Base) | `easy_to_easy` (vs Base) | Train (phút) | Tài nguyên |",
+                "| :---: | :--- | :--- | :--- | :--- | :--- | ---: | :--- |",
+            ]
+        )
+        for rank, entry in enumerate(cat.ranked_versions, start=1):
+            version_link = f"[`{entry.version}`](./checkpoint/{entry.algo_dir}/{entry.version}/)"
+            lines.append(
+                f"| {rank} | {version_link} | {format_variant_spec(entry)} "
+                f"| {format_cell(entry.hard_base)} | {format_cell(entry.transfer_base)} "
+                f"| {format_cell(entry.easy_base)} "
+                f"| {entry.training_seconds / 60:.1f} | {format_resources(entry)} |"
+            )
 
     lines.extend(
         [
             "",
             "## Quy tắc Xếp hạng & Kiểm định",
             "",
-            "- **Thứ tự sắp xếp:** Giảm dần theo Win Rate đối đầu `base_policy` theo thứ tự ưu tiên: `hard_to_hard` → `easy_to_hard` → `easy_to_easy` (nếu bằng Win Rate ở cùng mức ưu tiên sẽ xét tiếp `K/D` giảm dần).",
-            "- **Chọn phiên bản mới nhất:** Tự động chọn thư mục có số phiên bản cao nhất trong `report/checkpoint/<algorithm>/<version>/`.",
+            "- **Thứ tự sắp xếp:** Giảm dần theo Win Rate đối đầu `base_policy` theo thứ tự ưu tiên: `hard_to_hard` → `easy_to_hard` → `easy_to_easy` (nếu bằng Win Rate ở cùng mức ưu tiên sẽ xét tiếp `K/D` giảm dần; nếu vẫn bằng nhau ưu tiên phiên bản cao hơn).",
+            "- **Đại diện Leaderboard:** Với mỗi thư mục phân loại `report/checkpoint/<algorithm>/`, tự động chọn phiên bản xếp hạng cao nhất theo quy tắc trên.",
+            "- **Bảng xếp hạng từng phân loại:** Mỗi phân loại thuật toán có một mục riêng liệt kê toàn bộ các phiên bản theo thứ tự từ cao xuống thấp.",
             "- **Kiểm tra local trước khi push:**",
             "",
             "```bash",
@@ -256,12 +333,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        entries = collect_latest_checkpoints()
+        categories = collect_category_reports()
     except ValueError as err:
         print(err, file=sys.stderr)
         return 1
 
-    expected = render_readme(entries)
+    total_versions = sum(len(cat.ranked_versions) for cat in categories)
+    expected = render_readme(categories)
 
     if args.check:
         if not README_PATH.is_file():
@@ -275,11 +353,14 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 1
-        print(f"[PASS] report/README.md đã đồng bộ ({len(entries)} thuật toán).")
+        print(f"[PASS] report/README.md đã đồng bộ ({len(categories)} phân loại, {total_versions} phiên bản).")
         return 0
 
     README_PATH.write_text(expected, encoding="utf-8", newline="\n")
-    print(f"[UPDATED] Đã sinh {README_PATH.relative_to(REPO_ROOT).as_posix()} ({len(entries)} thuật toán).")
+    print(
+        f"[UPDATED] Đã sinh {README_PATH.relative_to(REPO_ROOT).as_posix()} "
+        f"({len(categories)} phân loại, {total_versions} phiên bản)."
+    )
     return 0
 
 

@@ -1,6 +1,4 @@
-"""`EnvBatch` + `MultiEnv`: E môi trường battle_zones chạy tuần tự trong cùng tiến trình,
-tích hợp `RewardShaper` trực tiếp trên `DEVICE`.
-"""
+"""`EnvBatch`, `StepResult` + `MultiEnv`: mô phỏng toàn bộ E môi trường rồi tính phần thưởng một thể theo batch."""
 
 from __future__ import annotations
 
@@ -10,81 +8,68 @@ import battle_zones as bz
 import numpy as np
 import torch
 
-from src.common.reward_shaper import PostActionContext, PreActionContext, RewardShaper
-from src.common.utils import DEVICE, Policy, stack_obs, team_names
-
-
-STATE_DOWNSAMPLED_CHANNELS = 9
-_HP_CHANNEL_INDICES = (2, 4)  # own_hp (kênh 2) và enemy_hp (kênh 4)
-
-
-def downsample_state(state, pooling_size: int = 3) -> np.ndarray:
-    """Nén Global State (..., H, W, 7) -> (..., H//p, W//p, 9) tuyệt đối không padding.
-
-    - 7 kênh đầu: mean pooling trên toàn bộ 7 kênh gốc
-      [obstacle, own_presence, own_hp, enemy_presence, enemy_hp, red_zone, green_zone].
-    - 2 kênh sau: max pooling cho 2 lớp HP [own_hp_max (kênh 2), enemy_hp_max (kênh 4)].
-    """
-    arr = np.asarray(state, dtype=np.float32)
-    H, W, C = arr.shape[-3], arr.shape[-2], arr.shape[-1]
-    if H % pooling_size or W % pooling_size:
-        raise ValueError(f"H={H}, W={W} không chia hết cho pooling_size={pooling_size}")
-    h_out = H // pooling_size
-    w_out = W // pooling_size
-    blocks = arr.reshape(*arr.shape[:-3], h_out, pooling_size, w_out, pooling_size, C)
-    mean_pooled = blocks.mean(axis=(-4, -2))
-    hp_max_pooled = blocks[..., _HP_CHANNEL_INDICES].max(axis=(-4, -2))
-    return np.concatenate([mean_pooled, hp_max_pooled], axis=-1)
+from src.common.custom_utils import (
+    STATE_DOWNSAMPLED_CHANNELS,
+    act_policy_batch,
+    preprocess_dual_state,
+    stack_obs_into,
+)
+from src.common.reward_shaper import RewardShaper
+from src.common.utils import DEVICE, Policy, TorchPolicy, team_names
 
 
 @dataclass
 class EnvBatch:
     """Ảnh chụp trạng thái đã đóng gói của toàn bộ E môi trường tại một bước thời gian."""
-    obs_red: torch.Tensor     # float32 (E, N, 13, 13, 7) trên DEVICE
-    alive_red: torch.Tensor   # float32 (E, N) trên DEVICE
-    obs_blue: np.ndarray      # float32 (E, N, 13, 13, 7) trên CPU cho đối thủ
-    alive_blue: np.ndarray    # float32 (E, N) trên CPU
-    state: torch.Tensor       # float32 (E, H', W', C_s) trên DEVICE (45x45x7 nếu pooling_size<=1, ngược lại 15x15x9)
+
+    obs_red: torch.Tensor       # float32 (E, N, 13, 13, 7) trên DEVICE
+    alive_red: torch.Tensor     # float32 (E, N) trên DEVICE
+    obs_blue: np.ndarray        # float32 (E, N, 13, 13, 7) trên CPU cho đối thủ
+    alive_blue: np.ndarray      # float32 (E, N) trên CPU
+    state_fine: torch.Tensor    # float32 (E, 15, 15, 9) trên DEVICE
+    state_coarse: torch.Tensor  # float32 (E, 9, 9, 9) trên DEVICE
 
 
 @dataclass
-class DualStepResult:
-    """Kết quả 1 bước song song tách bạch phần thưởng và cờ kết thúc `self` / `team`."""
+class StepResult:
+    """Kết quả một bước mô phỏng đồng thời E môi trường với 1 luồng phần thưởng hợp nhất."""
+
     next_batch: EnvBatch
-    self_rewards: torch.Tensor     # (E, N) float32
-    team_rewards: torch.Tensor     # (E,) float32
-    self_dones: torch.Tensor       # (E, N) float32
-    self_truncations: torch.Tensor # (E, N) float32
-    team_dones: torch.Tensor       # (E,) float32
-    team_truncations: torch.Tensor # (E,) float32
-    trunc_batch: tuple[list[int], torch.Tensor, torch.Tensor, torch.Tensor] | None
+    rewards: torch.Tensor          # float32 (E, N) trên DEVICE
+    dones: torch.Tensor            # float32 (E, N) trên DEVICE
+    truncations: torch.Tensor      # float32 (E, N) trên DEVICE
+    truncation_batch: tuple[list[int], torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
     finished_episodes: list[tuple[int, dict]]
 
 
 class MultiEnv:
-    """Quản lý đồng thời E môi trường tuần tự trong cùng tiến trình, gắn trực tiếp RewardShaper trên DEVICE."""
+    """Quản lý E môi trường trong cùng tiến trình: mô phỏng toàn bộ rồi tính `RewardShaper` một thể."""
 
     def __init__(
         self,
         setting: str,
         seed: int,
-        cfg,
+        config,
         reward_shaper: RewardShaper | None = None,
     ):
-        self.reward_shaper = reward_shaper if reward_shaper is not None else RewardShaper(cfg)
+        self.reward_shaper = reward_shaper if reward_shaper is not None else RewardShaper(config)
         self.envs: list[bz.BattleZonesParallelEnv] = [
-            bz.parallel_env(setting, max_cycles=cfg.max_cycles, **self.reward_shaper.env_reward_args)
-            for _ in range(cfg.num_envs)
+            bz.parallel_env(
+                setting,
+                max_cycles=int(config.max_cycles),
+                **self.reward_shaper.env_reward_args,
+            )
+            for _ in range(int(config.num_envs))
         ]
         self.num_envs = len(self.envs)
-        self.pooling_size = int(getattr(cfg, "state_pooling_size", 1))
-        self.episode_seeds = [seed + env_idx * 10000 for env_idx in range(self.num_envs)]
-        mc_min = getattr(cfg, "max_cycles_min", None)
-        mc_max = getattr(cfg, "max_cycles_max", None)
+        self.episode_seeds = [int(seed) + env_index * 10000 for env_index in range(self.num_envs)]
+
+        min_cycles = getattr(config, "max_cycles_min", None)
+        max_cycles = getattr(config, "max_cycles_max", None)
         self._max_cycles_range: tuple[int, int] | None = (
-            (int(mc_min), int(mc_max)) if (mc_min is not None and mc_max is not None) else None
+            (int(min_cycles), int(max_cycles)) if (min_cycles is not None and max_cycles is not None) else None
         )
-        self._max_cycles_rng = np.random.default_rng(seed + 777)
+        self._max_cycles_rng = np.random.default_rng(int(seed) + 777)
 
         self.red_agents = team_names(self.envs[0], "red")
         self.blue_agents = team_names(self.envs[0], "blue")
@@ -92,246 +77,258 @@ class MultiEnv:
         assert self.num_agents == 81, f"Expected 81 red agents, got {self.num_agents}"
 
         self.obs_shape = (13, 13, 7)
-        raw_h, raw_w = 45, 45
-        if self.pooling_size <= 1:
-            self.state_shape = (raw_h, raw_w, 7)
-        else:
-            self.state_shape = (raw_h // self.pooling_size, raw_w // self.pooling_size, STATE_DOWNSAMPLED_CHANNELS)
+        self.state_fine_shape = (15, 15, STATE_DOWNSAMPLED_CHANNELS)
+        self.state_coarse_shape = (9, 9, STATE_DOWNSAMPLED_CHANNELS)
 
-        # Trạng thái hiện hành của từng môi trường (cập nhật tuần tự trong vòng for)
-        self._obs_envs: list[dict] = [{} for _ in range(self.num_envs)]
-        self._state_envs: list[np.ndarray] = [
-            np.zeros(self.state_shape, dtype=np.float32) for _ in range(self.num_envs)
-        ]
-        self._alive_red_np = np.zeros((self.num_envs, self.num_agents), dtype=np.float32)
+        # Bộ đệm NumPy tái sử dụng: state toàn cục được nén ngay sau step/reset để giảm bộ nhớ lưu trữ
+        self._obs_red_np = np.zeros((self.num_envs, self.num_agents) + self.obs_shape, dtype=np.float32)       # (E, N, 13, 13, 7)
+        self._alive_red_np = np.zeros((self.num_envs, self.num_agents), dtype=np.float32)                      # (E, N)
+        self._obs_blue_np = np.zeros((self.num_envs, self.num_agents) + self.obs_shape, dtype=np.float32)      # (E, N, 13, 13, 7)
+        self._alive_blue_np = np.zeros((self.num_envs, self.num_agents), dtype=np.float32)                     # (E, N)
+        self._state_fine_np = np.zeros((self.num_envs,) + self.state_fine_shape, dtype=np.float32)             # (E, 15, 15, 9)
+        self._state_coarse_np = np.zeros((self.num_envs,) + self.state_coarse_shape, dtype=np.float32)         # (E, 9, 9, 9)
+
+        self._post_obs_red_np = np.zeros((self.num_envs, self.num_agents) + self.obs_shape, dtype=np.float32)  # (E, N, 13, 13, 7)
+        self._post_alive_red_np = np.zeros((self.num_envs, self.num_agents), dtype=np.float32)                 # (E, N)
+        self._raw_rewards_np = np.zeros((self.num_envs, self.num_agents), dtype=np.float32)                    # (E, N)
+        self._dones_np = np.zeros((self.num_envs, self.num_agents), dtype=np.float32)                          # (E, N)
+        self._truncations_np = np.zeros((self.num_envs, self.num_agents), dtype=np.float32)                    # (E, N)
+        self._episode_heal_np = np.zeros((self.num_envs,), dtype=np.float32)                                   # (E,) tổng HP hồi phe đỏ trong episode
+        self._episode_steps_np = np.zeros((self.num_envs,), dtype=np.int64)                                    # (E,) số step hiện tại của episode
 
     def __enter__(self):
         return self
 
-    def __exit__(self, exc_type, exc, tb):
+    def __exit__(self, exc_type, exc_value, traceback):
         self.close()
 
-    def __getitem__(self, idx: int):
-        return self.envs[idx]
+    def __getitem__(self, env_index: int):
+        return self.envs[env_index]
 
     def __iter__(self):
         return iter(self.envs)
 
-    def agents(self, idx: int) -> set[str]:
-        return set(self.envs[idx].agents)
+    def agents(self, env_index: int) -> set[str]:
+        return set(self.envs[env_index].agents)
 
-    def _format_state(self, raw_state: np.ndarray) -> np.ndarray:
-        if self.pooling_size <= 1:
-            return np.asarray(raw_state, dtype=np.float32)
-        return downsample_state(raw_state, self.pooling_size)
-
-    def state(self, idx: int) -> np.ndarray:
-        return self._format_state(self.envs[idx].state(team="red"))
+    def state(self, env_index: int) -> np.ndarray:
+        return np.asarray(self.envs[env_index].state(team="red"), dtype=np.float32)
 
     def get_kill_deaths(self) -> list[tuple[int, int]]:
-        """Trả về danh sách (red_kills, red_deaths) hiện tại của từng môi trường từ env.get_stats()."""
-        out: list[tuple[int, int]] = []
+        """Trả về danh sách `(red_kills, red_deaths)` hiện tại của từng environment."""
+        output: list[tuple[int, int]] = []
         for env in self.envs:
             stats = env.get_stats()
-            out.append((int(stats["red_kills"]), int(stats["red_deaths"])))
-        return out
+            output.append((int(stats["red_kills"]), int(stats["red_deaths"])))
+        return output
 
-    def reset_env(self, idx: int) -> None:
-        """Reset một môi trường cụ thể và cập nhật obs/state nội bộ."""
-        env = self.envs[idx]
+    def reset_env(self, env_index: int) -> None:
+        """Reset một environment cụ thể và cập nhật bộ đệm obs/state nội bộ."""
+        env = self.envs[env_index]
         if self._max_cycles_range is not None:
-            lo, hi = self._max_cycles_range
-            env.max_cycles = int(self._max_cycles_rng.integers(lo, hi + 1))
-        obs_dict, _ = env.reset(seed=self.episode_seeds[idx])
-        self.episode_seeds[idx] += 1
-        self._obs_envs[idx] = obs_dict
-        self._state_envs[idx] = self._format_state(env.state(team="red"))
+            min_cycles, max_cycles = self._max_cycles_range
+            env.max_cycles = int(self._max_cycles_rng.integers(min_cycles, max_cycles + 1))
+        obs_dict, _ = env.reset(seed=self.episode_seeds[env_index])
+        self.episode_seeds[env_index] += 1
+        live_agents = set(env.agents)
+        stack_obs_into(obs_dict, self.red_agents, live_agents, self._obs_red_np[env_index], self._alive_red_np[env_index])
+        stack_obs_into(obs_dict, self.blue_agents, live_agents, self._obs_blue_np[env_index], self._alive_blue_np[env_index])
+        # Nén ngay raw state (45, 45, 7) thành state_fine (15, 15, 9) và state_coarse (9, 9, 9)
+        raw_state = np.asarray(env.state(team="red"), dtype=np.float32)
+        state_fine, state_coarse = preprocess_dual_state(raw_state)
+        self._state_fine_np[env_index] = state_fine
+        self._state_coarse_np[env_index] = state_coarse
+        self._episode_heal_np[env_index] = 0.0
+        self._episode_steps_np[env_index] = 0
 
     def reset_all(self) -> EnvBatch:
-        """Reset toàn bộ E môi trường và trả về EnvBatch đầu tiên trên DEVICE."""
-        for env_idx in range(self.num_envs):
-            self.reset_env(env_idx)
+        """Reset toàn bộ E môi trường và trả về `EnvBatch` đầu tiên trên `DEVICE`."""
+        for env_index in range(self.num_envs):
+            self.reset_env(env_index)
         return self.current_batch()
 
     def current_batch(self) -> EnvBatch:
-        """Đóng gói obs và state hiện tại của E môi trường thành 1 EnvBatch trên DEVICE."""
-        obs_red = np.zeros((self.num_envs, self.num_agents) + self.obs_shape, dtype=np.float32)
-        alive_red = np.zeros((self.num_envs, self.num_agents), dtype=np.float32)
-        obs_blue = np.zeros((self.num_envs, self.num_agents) + self.obs_shape, dtype=np.float32)
-        alive_blue = np.zeros((self.num_envs, self.num_agents), dtype=np.float32)
-
-        for env_idx in range(self.num_envs):
-            live_agents = self.agents(env_idx)
-            obs_red[env_idx], alive_red[env_idx] = stack_obs(self._obs_envs[env_idx], self.red_agents, live_agents)
-            obs_blue[env_idx], alive_blue[env_idx] = stack_obs(self._obs_envs[env_idx], self.blue_agents, live_agents)
-
-        self._alive_red_np = alive_red
+        """Đóng gói obs và dual-scale state đã nén hiện tại thành `EnvBatch` trên `DEVICE`."""
         return EnvBatch(
-            obs_red=torch.tensor(obs_red, dtype=torch.float32, device=DEVICE),
-            alive_red=torch.tensor(alive_red, dtype=torch.float32, device=DEVICE),
-            obs_blue=obs_blue,
-            alive_blue=alive_blue,
-            state=torch.tensor(np.stack(self._state_envs, axis=0), dtype=torch.float32, device=DEVICE),
+            obs_red=torch.tensor(self._obs_red_np, dtype=torch.float32, device=DEVICE),            # (E, N, 13, 13, 7)
+            alive_red=torch.tensor(self._alive_red_np, dtype=torch.float32, device=DEVICE),        # (E, N)
+            obs_blue=self._obs_blue_np.copy(),                                                     # (E, N, 13, 13, 7)
+            alive_blue=self._alive_blue_np.copy(),                                                 # (E, N)
+            state_fine=torch.tensor(self._state_fine_np, dtype=torch.float32, device=DEVICE),      # (E, 15, 15, 9)
+            state_coarse=torch.tensor(self._state_coarse_np, dtype=torch.float32, device=DEVICE),  # (E, 9, 9, 9)
         )
 
-    def _step_batch_impl(
+    def _compute_opponent_actions(
         self,
         batch: EnvBatch,
-        actions_red: torch.Tensor | np.ndarray,
         opponents: list[tuple[int | str | None, Policy]],
-        dual_rewards: bool,
-    ):
-        actions_red_t = torch.as_tensor(actions_red, dtype=torch.long, device=DEVICE)
-        actions_red_np = actions_red_t.detach().cpu().numpy()
-
-        self_rewards_batch = torch.zeros((self.num_envs, self.num_agents), dtype=torch.float32, device=DEVICE)
-        team_rewards_batch = torch.zeros((self.num_envs,), dtype=torch.float32, device=DEVICE)
-        self_dones_batch = torch.zeros((self.num_envs, self.num_agents), dtype=torch.float32, device=DEVICE)
-        self_trunc_batch = torch.zeros((self.num_envs, self.num_agents), dtype=torch.float32, device=DEVICE)
-        team_dones_batch = torch.zeros((self.num_envs,), dtype=torch.float32, device=DEVICE)
-        team_trunc_batch = torch.zeros((self.num_envs,), dtype=torch.float32, device=DEVICE)
-        finished_episodes: list[tuple[int, dict]] = []
-
-        trunc_indices: list[int] = []
-        trunc_obs_list: list[torch.Tensor] = []
-        trunc_alive_list: list[torch.Tensor] = []
-        trunc_state_list: list[np.ndarray] = []
-
-        next_obs_red_list: list[torch.Tensor] = []
-        next_alive_red_list: list[torch.Tensor] = []
-        next_alive_red_np = np.zeros((self.num_envs, self.num_agents), dtype=np.float32)
-        next_obs_blue_np = np.zeros((self.num_envs, self.num_agents) + self.obs_shape, dtype=np.float32)
-        next_alive_blue_np = np.zeros((self.num_envs, self.num_agents), dtype=np.float32)
-
-        for env_idx in range(self.num_envs):
-            env = self.envs[env_idx]
-            _opponent_id, opponent_policy = opponents[env_idx]
-
-            actions_blue = {
-                name: int(act)
-                for name, act, alive in zip(
-                    self.blue_agents, opponent_policy.act(batch.obs_blue[env_idx]), batch.alive_blue[env_idx]
-                )
-                if alive
-            }
-            actions_red_dict = {
-                name: int(act)
-                for name, act, alive in zip(
-                    self.red_agents, actions_red_np[env_idx], self._alive_red_np[env_idx]
-                )
-                if alive
-            }
-
-            pre_ctx = PreActionContext(
-                obs=batch.obs_red[env_idx],
-                actions=actions_red_t[env_idx],
+    ) -> np.ndarray:
+        """Tính hành động phe xanh, gom micro-batch cho các env dùng chung cùng một `TorchPolicy`."""
+        blue_actions = np.zeros((self.num_envs, self.num_agents), dtype=np.int32)
+        policy_groups: dict[tuple, list[int]] = {}
+        policy_objects: dict[tuple, Policy] = {}
+        for env_index, (opponent_id, opponent_policy) in enumerate(opponents):
+            group_key = (
+                opponent_id,
+                bool(getattr(opponent_policy, "det", False)),
+                id(getattr(opponent_policy, "m", opponent_policy)),
             )
+            policy_groups.setdefault(group_key, []).append(env_index)
+            policy_objects[group_key] = opponent_policy
 
-            next_obs, rewards, _terminated, _truncated, _info = env.step(actions_red_dict | actions_blue)
-            next_raw_state = env.state(team="red")
-            episode_done = len(env.agents) == 0
-
-            live_post = next_obs.keys() if episode_done else set(env.agents)
-            post_obs_red_np, post_alive_red_np = stack_obs(next_obs, self.red_agents, live_post)
-            raw_rew = RewardShaper.rewards_to_array(rewards, self.red_agents)
-
-            post_ctx = PostActionContext(
-                obs=post_obs_red_np,
-                state=next_raw_state,
-                raw_rewards=raw_rew,
-                done=episode_done,
-            )
-            if dual_rewards:
-                r_self, r_team = self.reward_shaper.compute_dual(pre_ctx, post_ctx)
-                self_rewards_batch[env_idx] = r_self
-                team_rewards_batch[env_idx] = r_team
+        for group_key, env_indices in policy_groups.items():
+            opponent_policy = policy_objects[group_key]
+            if len(env_indices) > 1 and (isinstance(opponent_policy, TorchPolicy) or hasattr(opponent_policy, "act_batch")):
+                blue_actions[env_indices] = act_policy_batch(opponent_policy, batch.obs_blue[env_indices])
             else:
-                self_rewards_batch[env_idx] = self.reward_shaper.compute(pre_ctx, post_ctx)
-
-            if episode_done:
-                stats = env.get_stats()
-                finished_episodes.append((env_idx, stats))
-                self_dones_batch[env_idx] = 1.0
-                team_dones_batch[env_idx] = 1.0
-
-                # Nếu bị cắt do hết max_cycles khi cả hai phe còn quân -> gom dữ liệu để bootstrap theo batch
-                if stats["red_alive"] > 0 and stats["blue_alive"] > 0 and next_obs:
-                    self_trunc_batch[env_idx] = post_ctx.alive.float()
-                    if self.reward_shaper._outcome_reward == 0.0:
-                        team_trunc_batch[env_idx] = 1.0
-                    trunc_indices.append(env_idx)
-                    trunc_obs_list.append(post_ctx.obs)
-                    trunc_alive_list.append(post_ctx.alive.float())
-                    trunc_state_list.append(self._format_state(next_raw_state))
-
-                self.reset_env(env_idx)
-                live_reset = self.agents(env_idx)
-                reset_obs_red, reset_alive_red = stack_obs(self._obs_envs[env_idx], self.red_agents, live_reset)
-                next_obs_blue_np[env_idx], next_alive_blue_np[env_idx] = stack_obs(
-                    self._obs_envs[env_idx], self.blue_agents, live_reset
-                )
-                next_alive_red_np[env_idx] = reset_alive_red
-                next_obs_red_list.append(torch.tensor(reset_obs_red, dtype=torch.float32, device=DEVICE))
-                next_alive_red_list.append(torch.tensor(reset_alive_red, dtype=torch.float32, device=DEVICE))
-            else:
-                self_dones_batch[env_idx] = 1.0 - post_ctx.alive.float()
-                self._obs_envs[env_idx] = next_obs
-                self._state_envs[env_idx] = self._format_state(next_raw_state)
-                next_alive_red_np[env_idx] = post_alive_red_np
-                next_obs_red_list.append(post_ctx.obs)
-                next_alive_red_list.append(post_ctx.alive.float())
-                next_obs_blue_np[env_idx], next_alive_blue_np[env_idx] = stack_obs(
-                    next_obs, self.blue_agents, live_post
-                )
-
-        trunc_batch = None
-        if trunc_indices:
-            trunc_batch = (
-                trunc_indices,
-                torch.stack(trunc_obs_list, dim=0),
-                torch.stack(trunc_alive_list, dim=0),
-                torch.tensor(np.stack(trunc_state_list, axis=0), dtype=torch.float32, device=DEVICE),
-            )
-
-        self._alive_red_np = next_alive_red_np
-        next_batch = EnvBatch(
-            obs_red=torch.stack(next_obs_red_list, dim=0),
-            alive_red=torch.stack(next_alive_red_list, dim=0),
-            obs_blue=next_obs_blue_np,
-            alive_blue=next_alive_blue_np,
-            state=torch.tensor(np.stack(self._state_envs, axis=0), dtype=torch.float32, device=DEVICE),
-        )
-        if dual_rewards:
-            return DualStepResult(
-                next_batch=next_batch,
-                self_rewards=self_rewards_batch,
-                team_rewards=team_rewards_batch,
-                self_dones=self_dones_batch,
-                self_truncations=self_trunc_batch,
-                team_dones=team_dones_batch,
-                team_truncations=team_trunc_batch,
-                trunc_batch=trunc_batch,
-                finished_episodes=finished_episodes,
-            )
-        return next_batch, self_rewards_batch, self_dones_batch, trunc_batch, finished_episodes
+                for env_index in env_indices:
+                    blue_actions[env_index] = opponent_policy.act(batch.obs_blue[env_index])
+        return blue_actions
 
     def step_batch(
         self,
         batch: EnvBatch,
         actions_red: torch.Tensor | np.ndarray,
         opponents: list[tuple[int | str | None, Policy]],
-    ):
-        """Thực thi tuần tự 1 bước trên E môi trường (tương thích QMIX và giao diện cũ)."""
-        return self._step_batch_impl(batch, actions_red, opponents, dual_rewards=False)
+    ) -> StepResult:
+        """Simulate toàn bộ E môi trường trước, nén state ngay tại chỗ, rồi tính RewardShaper theo batch."""
+        # Chuyển hành động phe đỏ về CPU int64 (E, N) và lấy hành động phe xanh (E, N)
+        actions_red_np = torch.as_tensor(actions_red, dtype=torch.long).detach().cpu().numpy()
+        actions_blue_np = self._compute_opponent_actions(batch, opponents)
 
-    def step_batch_dual(
-        self,
-        batch: EnvBatch,
-        actions_red: torch.Tensor | np.ndarray,
-        opponents: list[tuple[int | str | None, Policy]],
-    ) -> DualStepResult:
-        """Thực thi tuần tự 1 bước trên E môi trường, tách riêng `self_rewards (E,N)` và `team_rewards (E,)`."""
-        return self._step_batch_impl(batch, actions_red, opponents, dual_rewards=True)
+        pre_obs_np = self._obs_red_np.copy()                    # (E, N, 13, 13, 7)
+        episode_dones_np = np.zeros((self.num_envs,), dtype=bool)
+        step_counts_np = np.zeros((self.num_envs,), dtype=np.int64)
+        terminal_indices: list[int] = []
+        terminal_raw_states: list[np.ndarray] = []              # K x (45, 45, 7) cho env có agent tử trận hoặc hết trận
+        finished_episodes: list[tuple[int, dict]] = []
+
+        truncation_indices: list[int] = []
+        truncation_obs_list: list[np.ndarray] = []
+        truncation_alive_list: list[np.ndarray] = []
+        truncation_state_fine_list: list[np.ndarray] = []
+        truncation_state_coarse_list: list[np.ndarray] = []
+
+        # Pha 1: Mô phỏng tuần tự E môi trường và nén state ngay sau env.step()
+        for env_index in range(self.num_envs):
+            env = self.envs[env_index]
+            action_dict = {
+                name: int(action)
+                for name, action, alive in zip(
+                    self.blue_agents, actions_blue_np[env_index], batch.alive_blue[env_index]
+                )
+                if alive
+            }
+            action_dict.update(
+                {
+                    name: int(action)
+                    for name, action, alive in zip(
+                        self.red_agents, actions_red_np[env_index], self._alive_red_np[env_index]
+                    )
+                    if alive
+                }
+            )
+
+            next_obs, rewards, _terminated, _truncated, _info = env.step(action_dict)
+            self._episode_steps_np[env_index] += 1
+            step_counts_np[env_index] = self._episode_steps_np[env_index]
+            next_raw_state = np.asarray(env.state(team="red"), dtype=np.float32)  # (45, 45, 7)
+            episode_done = len(env.agents) == 0
+            live_post = next_obs.keys() if episode_done else set(env.agents)
+
+            # Đọc obs (N, 13, 13, 7), alive (N,) và reward gốc (N,) vào bộ đệm hậu bước
+            stack_obs_into(
+                next_obs,
+                self.red_agents,
+                live_post,
+                self._post_obs_red_np[env_index],
+                self._post_alive_red_np[env_index],
+            )
+            self._raw_rewards_np[env_index] = RewardShaper.rewards_to_array(rewards, self.red_agents)
+
+            # Tích lũy lượng HP hồi phục thực tế của cả đội đỏ trong bước hiện tại
+            pre_hp = pre_obs_np[env_index, :, 6, 6, 2]
+            post_hp = self._post_obs_red_np[env_index, :, 6, 6, 2]
+            alive_pre_mask = pre_hp > 0.0
+            if np.any(alive_pre_mask):
+                self._episode_heal_np[env_index] += float(np.maximum(0.0, post_hp - pre_hp)[alive_pre_mask].sum())
+            has_agent_death = bool(np.any(alive_pre_mask & (post_hp <= 0.0)))
+
+            if episode_done or has_agent_death:
+                terminal_indices.append(env_index)
+                terminal_raw_states.append(next_raw_state)
+
+            if episode_done:
+                episode_dones_np[env_index] = True
+                stats = env.get_stats()
+                survival_hp = float(next_raw_state[..., 2].sum())
+                stats["red_heal_total"] = float(self._episode_heal_np[env_index])
+                stats["red_survival_hp"] = survival_hp
+                stats["red_survival_hp_pct"] = 100.0 * survival_hp / max(1, int(stats["n_red"]))
+                finished_episodes.append((env_index, stats))
+                self._dones_np[env_index] = 1.0
+
+                # Nếu hết giờ mà 2 đội còn sống, lưu trạng thái nén để bootstrap V(s_T)
+                if stats["red_alive"] > 0 and stats["blue_alive"] > 0 and next_obs:
+                    state_fine_trunc, state_coarse_trunc = preprocess_dual_state(next_raw_state)
+                    self._truncations_np[env_index] = self._post_alive_red_np[env_index]
+                    truncation_indices.append(env_index)
+                    truncation_obs_list.append(self._post_obs_red_np[env_index].copy())
+                    truncation_alive_list.append(self._post_alive_red_np[env_index].copy())
+                    truncation_state_fine_list.append(state_fine_trunc)
+                    truncation_state_coarse_list.append(state_coarse_trunc)
+                else:
+                    self._truncations_np[env_index] = 0.0
+
+                self.reset_env(env_index)
+            else:
+                state_fine, state_coarse = preprocess_dual_state(next_raw_state)
+                self._dones_np[env_index] = 1.0 - self._post_alive_red_np[env_index]
+                self._truncations_np[env_index] = 0.0
+                self._obs_red_np[env_index] = self._post_obs_red_np[env_index]
+                self._alive_red_np[env_index] = self._post_alive_red_np[env_index]
+                self._state_fine_np[env_index] = state_fine
+                self._state_coarse_np[env_index] = state_coarse
+                stack_obs_into(
+                    next_obs,
+                    self.blue_agents,
+                    live_post,
+                    self._obs_blue_np[env_index],
+                    self._alive_blue_np[env_index],
+                )
+
+        # Pha 2: Tính phần thưởng hợp nhất (E, N) một lần trên DEVICE cho toàn batch
+        terminal_states_array = np.stack(terminal_raw_states, axis=0) if terminal_raw_states else None
+        rewards_tensor = self.reward_shaper.compute_batch(
+            pre_obs=pre_obs_np,
+            post_obs=self._post_obs_red_np,
+            raw_rewards=self._raw_rewards_np,
+            dones=episode_dones_np,
+            done_states=terminal_states_array,
+            done_indices=terminal_indices,
+            episode_steps=step_counts_np,
+        )
+
+        # Đóng gói batch bootstrap (K, ...) cho các env bị cắt do timeout
+        truncation_batch = None
+        if truncation_indices:
+            truncation_batch = (
+                truncation_indices,
+                torch.tensor(np.stack(truncation_obs_list, axis=0), dtype=torch.float32, device=DEVICE),           # (K, N, 13, 13, 7)
+                torch.tensor(np.stack(truncation_alive_list, axis=0), dtype=torch.float32, device=DEVICE),         # (K, N)
+                torch.tensor(np.stack(truncation_state_fine_list, axis=0), dtype=torch.float32, device=DEVICE),    # (K, 15, 15, 9)
+                torch.tensor(np.stack(truncation_state_coarse_list, axis=0), dtype=torch.float32, device=DEVICE),  # (K, 9, 9, 9)
+            )
+
+        next_batch = self.current_batch()
+        return StepResult(
+            next_batch=next_batch,
+            rewards=rewards_tensor,
+            dones=torch.tensor(self._dones_np, dtype=torch.float32, device=DEVICE),
+            truncations=torch.tensor(self._truncations_np, dtype=torch.float32, device=DEVICE),
+            truncation_batch=truncation_batch,
+            finished_episodes=finished_episodes,
+        )
 
     def close(self) -> None:
         for env in self.envs:

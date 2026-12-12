@@ -41,8 +41,63 @@ NOTEBOOK_CONFIGS: list[dict[str, Any]] = [
                 "header": "### E.",
                 "sources": [{"path": "src/common/reward_shaper.py", "exclude_defs": ["RewardShaperConfig"]}],
             },
-            {"section": "## 6.", "header": "### F.", "sources": "src/common/multi_env.py"},
+            {"section": "## 6.", "header": "### F.", "sources": ["src/common/custom_utils.py", "src/common/multi_env.py"]},
             {"section": "## 6.", "header": "### G.", "sources": "src/algorithms/mappo/train_loop.py"},
+        ],
+    },
+    {
+        "notebook": "notebooks/Policy-based/matrpo.ipynb",
+        "modules": [
+            {"section": "## 5.", "header": "## 5.", "sources": "src/algorithms/matrpo/net.py"},
+            {
+                "section": "## 6.",
+                "header": "### A.",
+                "sources": [
+                    {"path": "src/common/reward_shaper.py", "include_defs": ["RewardShaperConfig"]},
+                    "src/algorithms/matrpo/config.py",
+                ],
+            },
+            {"section": "## 6.", "header": "### B.", "sources": "src/common/pfsp_pool.py"},
+            {"section": "## 6.", "header": "### C.", "sources": ["src/common/buffers/base.py", "src/common/buffers/rollout_buffer.py"]},
+            {"section": "## 6.", "header": "### D.", "sources": "src/algorithms/matrpo/trainer.py"},
+            {
+                "section": "## 6.",
+                "header": "### E.",
+                "sources": [{"path": "src/common/reward_shaper.py", "exclude_defs": ["RewardShaperConfig"]}],
+            },
+            {"section": "## 6.", "header": "### F.", "sources": ["src/common/custom_utils.py", "src/common/multi_env.py"]},
+            {"section": "## 6.", "header": "### G.", "sources": "src/algorithms/matrpo/train_loop.py"},
+        ],
+    },
+    {
+        "notebook": "notebooks/Policy-based/masac.ipynb",
+        "modules": [
+            {"section": "## 5.", "header": "## 5.", "sources": "src/algorithms/masac/net.py"},
+            {
+                "section": "## 6.",
+                "header": "### A.",
+                "sources": [
+                    {"path": "src/common/reward_shaper.py", "include_defs": ["RewardShaperConfig"]},
+                    "src/algorithms/masac/config.py",
+                ],
+            },
+            {"section": "## 6.", "header": "### B.", "sources": "src/common/pfsp_pool.py"},
+            {
+                "section": "## 6.",
+                "header": "### C.",
+                "sources": [
+                    "src/common/buffers/base.py",
+                    {"path": "src/common/buffers/replay_buffer.py", "include_defs": ["DualStateReplayBuffer"]},
+                ],
+            },
+            {"section": "## 6.", "header": "### D.", "sources": "src/algorithms/masac/trainer.py"},
+            {
+                "section": "## 6.",
+                "header": "### E.",
+                "sources": [{"path": "src/common/reward_shaper.py", "exclude_defs": ["RewardShaperConfig"]}],
+            },
+            {"section": "## 6.", "header": "### F.", "sources": ["src/common/custom_utils.py", "src/common/multi_env.py"]},
+            {"section": "## 6.", "header": "### G.", "sources": "src/algorithms/masac/train_loop.py"},
         ],
     },
     {

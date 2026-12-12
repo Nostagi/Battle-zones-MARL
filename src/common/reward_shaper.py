@@ -1,4 +1,4 @@
-"""`RewardShaperConfig`, `PreActionContext`, `PostActionContext` + `RewardShaper` theo `docs/environment/reward_design.md`."""
+"""`RewardShaperConfig`, `PreActionContext`, `PostActionContext` + `RewardShaper` hợp nhất một reward duy nhất."""
 
 from __future__ import annotations
 
@@ -12,205 +12,255 @@ from src.common.utils import DEVICE
 
 @dataclass
 class RewardShaperConfig:
-    """Siêu tham số phần thưởng (reward mang dấu dương, penalty mang dấu âm; đặt 0.0 để tắt thành phần)."""
+    """Siêu tham số phần thưởng hợp nhất (đặt 0.0 để tắt thành phần tương ứng)."""
 
-    # =========================================================
-    # Reward ngoại sinh truyền cho môi trường battle_zones
-    # (const KILL_REWARD = 5.0 cố định trong C++ engine)
-    # =========================================================
-    step_reward: float = -0.01             # s: thưởng mỗi bước sống (0.0 = tắt)
-    dead_penalty: float = -2.0             # -c_dead: phạt khi bị tiêu diệt
-    attack_penalty: float = -0.1           # -c_atk: chi phí mỗi hành động tấn công
-    attack_opponent_reward: float = 0.6    # r_hit: thưởng khi đánh trúng địch
+    # Công tắc tổng: True = dùng reward & shaping tùy chỉnh; False = chạy hoàn toàn trên raw reward gốc của môi trường
+    use_custom_reward: bool = True
 
-    # =========================================================
-    # O — Phần thưởng kết quả trận (bắt buộc ở bước cuối T)
-    # =========================================================
-    outcome_reward: float = 10.0           # B: độ lớn thưởng thắng / phạt thua (0.0 = tắt)
-    timeout_outcome_scale: float = 0.5     # rho in (0, 1): hệ số chênh lệch HP khi hết giờ
+    # Phần thưởng ngoại sinh truyền cho môi trường battle_zones (KILL_REWARD = 5.0 cố định trong C++ engine)
+    step_reward: float = -0.005
+    dead_penalty: float = -2.0
+    attack_penalty: float = -0.1
+    attack_opponent_reward: float = 1.0
 
-    # =========================================================
-    # C — Thế năng tiếp xúc (Contact PBRS)
-    # =========================================================
-    contact_potential_reward: float = 0.03 # c_C: hệ số thế năng tiếp cận địch (0.0 = tắt)
-    contact_d_max: float = 7.0             # d_max: khoảng cách quy ước khi không thấy địch
-    contact_gamma: float = 0.99            # gamma: bằng hệ số chiết khấu của thuật toán
+    # Phần thưởng kết quả trận ở bước kết thúc episode (phạt theo tỉ số khi timeout và chốt thắng/thua)
+    outcome_reward: float = 10.0
+    timeout_outcome_scale: float = 0.5
 
-    # =========================================================
-    # L — Thưởng hồi máu theo lượng HP thực tăng
-    # =========================================================
-    healing_reward: float = 0.5            # c_L: hệ số thưởng theo [x_{t+1} - x_t]_+ (0.0 = tắt)
-    healing_hp_threshold: float = 0.6      # theta: chỉ thưởng khi x_t < theta
+    # Thế năng tiếp xúc (Contact Potential-Based Reward Shaping)
+    contact_potential_reward: float = 0.03
+    contact_max_distance: float = 7.0
+    contact_gamma: float = 0.99
 
-    # =========================================================
-    # W — Phạt dồn cụm ở 4 ô cardinal
-    # =========================================================
-    crowding_penalty: float = -0.005       # -c_W: phạt tối đa khi 4 ô kề đều có đồng minh (0.0 = tắt)
+    # Thưởng hồi máu theo lượng HP thực tăng khi HP trước bước thấp hơn ngưỡng (tăng biên độ & ngưỡng)
+    healing_reward: float = 0.8
+    healing_hp_threshold: float = 0.85
 
-    def env_reward_args(self) -> dict:
-        """Bộ kwargs reward gốc truyền cho bz.parallel_env()."""
-        return dict(
-            step_reward=float(self.step_reward),
-            dead_penalty=float(self.dead_penalty),
-            attack_penalty=float(self.attack_penalty),
-            attack_opponent_reward=float(self.attack_opponent_reward),
-        )
+    # Phạt trực tiếp mỗi bước đứng trên vùng đỏ (RED_ZONE_CHANNEL)
+    red_zone_penalty: float = -0.05
+
+    # Phạt dồn cụm ở 4 ô lân cận cardinal
+    crowding_penalty: float = -0.005
+
+    def env_reward_args(self) -> dict[str, float]:
+        """Bộ kwargs reward gốc truyền cho `battle_zones.parallel_env()`; trả về `{}` khi chạy raw reward."""
+        if not self.use_custom_reward:
+            return {}
+        return {
+            "step_reward": float(self.step_reward),
+            "dead_penalty": float(self.dead_penalty),
+            "attack_penalty": float(self.attack_penalty),
+            "attack_opponent_reward": float(self.attack_opponent_reward),
+        }
 
 
 # ============================================================
 # Hằng số module-level (đặt cố định trên biến toàn cục DEVICE)
 # ============================================================
-OBS_SIZE = 13
-CENTER = 6
-N_CHANNELS = 7
+OBSERVATION_SIZE = 13
+OBSERVATION_CENTER = 6
+OBSERVATION_CHANNELS = 7
 
-# Tên kênh (channel) theo đúng thứ tự trong obs/state tensor (..., N_CHANNELS).
-OBSTACLE, ALLY_PRESENCE, ALLY_HP, ENEMY_PRESENCE, ENEMY_HP, RED_ZONE, GREEN_ZONE = range(N_CHANNELS)
+OBSTACLE_CHANNEL, ALLY_PRESENCE_CHANNEL, ALLY_HP_CHANNEL, ENEMY_PRESENCE_CHANNEL, ENEMY_HP_CHANNEL, RED_ZONE_CHANNEL, GREEN_ZONE_CHANNEL = range(
+    OBSERVATION_CHANNELS
+)
 
-# 4 hướng cardinal quanh tâm (trên, dưới, trái, phải) trên DEVICE.
-CARDINAL_Y = torch.tensor([CENTER - 1, CENTER + 1, CENTER,     CENTER    ], device=DEVICE)
-CARDINAL_X = torch.tensor([CENTER,     CENTER,     CENTER - 1, CENTER + 1], device=DEVICE)
+CARDINAL_ROWS = torch.tensor(
+    [OBSERVATION_CENTER - 1, OBSERVATION_CENTER + 1, OBSERVATION_CENTER, OBSERVATION_CENTER],
+    device=DEVICE,
+)
+CARDINAL_COLS = torch.tensor(
+    [OBSERVATION_CENTER, OBSERVATION_CENTER, OBSERVATION_CENTER - 1, OBSERVATION_CENTER + 1],
+    device=DEVICE,
+)
 
-# Bảng khoảng cách Chebyshev ||p - center||_inf kích thước (13, 13) trên DEVICE.
-_coords = torch.arange(OBS_SIZE, device=DEVICE, dtype=torch.float32) - CENTER
-CHEBYSHEV_DIST = torch.maximum(_coords[:, None].abs(), _coords[None, :].abs())
+_coords = torch.arange(OBSERVATION_SIZE, device=DEVICE, dtype=torch.float32) - OBSERVATION_CENTER
+CHEBYSHEV_DISTANCE = torch.maximum(_coords[:, None].abs(), _coords[None, :].abs())
 del _coords
 
 
-# ============================================================
-# Context (giữ nguyên cách khởi tạo, lưu trữ trực tiếp trên DEVICE)
-# ============================================================
 @dataclass
 class PreActionContext:
-    """Ngữ cảnh TRƯỚC khi gọi env.step() cho một môi trường (chỉ giữ obs & actions trên DEVICE)."""
-    obs: torch.Tensor       # float32 (N, 13, 13, 7) — trạng thái sống suy ra trực tiếp từ tâm obs
-    actions: torch.Tensor   # int64 (N,)
+    """Ngữ cảnh TRƯỚC khi gọi `env.step()` cho một môi trường."""
+
+    obs: torch.Tensor
+    actions: torch.Tensor
 
     def __post_init__(self):
         self.obs = torch.as_tensor(self.obs, dtype=torch.float32, device=DEVICE)
         self.actions = torch.as_tensor(self.actions, dtype=torch.long, device=DEVICE)
 
     @property
-    def alive(self) -> torch.Tensor:
-        """Mặt nạ bool (N,) suy ra từ HP bản thân tại tâm obs."""
-        return self.obs[:, CENTER, CENTER, ALLY_HP] > 0.0
+    def alive_mask(self) -> torch.Tensor:
+        """Mặt nạ bool `(N,)` suy ra từ HP bản thân tại tâm obs."""
+        return self.obs[:, OBSERVATION_CENTER, OBSERVATION_CENTER, ALLY_HP_CHANNEL] > 0.0
 
 
 @dataclass
 class PostActionContext:
-    """Ngữ cảnh SAU khi gọi env.step() cho một môi trường (chỉ giữ dữ liệu cốt lõi trên DEVICE)."""
-    obs: torch.Tensor          # float32 (N, 13, 13, 7)
-    state: torch.Tensor        # float32 (45, 45, 7) — raw state từ env.state(team="red")
-    raw_rewards: torch.Tensor  # float32 (N,) — phần thưởng thô từ env.step()
-    done: bool = False         # True khi episode kết thúc (len(env.agents) == 0)
+    """Ngữ cảnh SAU khi gọi `env.step()` cho một môi trường; chỉ chuyển `state` lên DEVICE khi `done=True`."""
 
-    alive: torch.Tensor = field(init=False, repr=False)
+    obs: torch.Tensor
+    state: torch.Tensor | np.ndarray | None
+    raw_rewards: torch.Tensor
+    done: bool = False
+    episode_step: int | None = None
+
+    alive_mask: torch.Tensor = field(init=False, repr=False)
 
     def __post_init__(self):
         self.obs = torch.as_tensor(self.obs, dtype=torch.float32, device=DEVICE)
-        self.state = torch.as_tensor(self.state, dtype=torch.float32, device=DEVICE)
+        if self.state is not None:
+            self.state = torch.as_tensor(self.state, dtype=torch.float32, device=DEVICE)
         self.raw_rewards = torch.as_tensor(self.raw_rewards, dtype=torch.float32, device=DEVICE)
-        self.alive = self.obs[:, CENTER, CENTER, ALLY_HP] > 0.0
+        self.alive_mask = self.obs[:, OBSERVATION_CENTER, OBSERVATION_CENTER, ALLY_HP_CHANNEL] > 0.0
 
 
-# ============================================================
-# RewardShaper
-# ============================================================
 class RewardShaper:
-    """Bộ định hình phần thưởng outcome-driven (O + C + L + W) chạy trực tiếp trên DEVICE."""
+    """Bộ định hình phần thưởng hợp nhất chạy trực tiếp trên `DEVICE` theo batch `(E, N)`."""
 
-    def __init__(self, cfg):
-        self.cfg: RewardShaperConfig = cfg if isinstance(cfg, RewardShaperConfig) else cfg.reward
-
-        self._outcome_reward = float(self.cfg.outcome_reward)
-        self._timeout_outcome_scale = float(self.cfg.timeout_outcome_scale)
-
-        self._contact_potential_reward = float(self.cfg.contact_potential_reward)
-        self._contact_d_max = float(self.cfg.contact_d_max)
-        self._contact_gamma = float(self.cfg.contact_gamma)
-
-        self._healing_reward = float(self.cfg.healing_reward)
-        self._healing_hp_threshold = float(self.cfg.healing_hp_threshold)
-
-        self._crowding_penalty = float(self.cfg.crowding_penalty)
+    def __init__(self, config):
+        self.config: RewardShaperConfig = (
+            config if isinstance(config, RewardShaperConfig) else config.reward
+        )
+        self._use_custom_reward = bool(self.config.use_custom_reward)
+        self._outcome_reward = float(self.config.outcome_reward)
+        self._timeout_outcome_scale = float(self.config.timeout_outcome_scale)
+        self._contact_potential_reward = float(self.config.contact_potential_reward)
+        self._contact_max_distance = float(self.config.contact_max_distance)
+        self._contact_gamma = float(self.config.contact_gamma)
+        self._healing_reward = float(self.config.healing_reward)
+        self._healing_hp_threshold = float(self.config.healing_hp_threshold)
+        self._red_zone_penalty = float(self.config.red_zone_penalty)
+        self._crowding_penalty = float(self.config.crowding_penalty)
 
     @property
-    def env_reward_args(self) -> dict:
-        """kwargs reward gốc truyền cho bz.parallel_env() của mọi env trong MultiEnv."""
-        return self.cfg.env_reward_args()
+    def env_reward_args(self) -> dict[str, float]:
+        """kwargs reward gốc truyền cho `battle_zones.parallel_env()` của mọi environment."""
+        return self.config.env_reward_args()
 
     @staticmethod
     def rewards_to_array(rewards: dict, agent_names: list[str]) -> np.ndarray:
-        """dict reward của env -> mảng (N,) float32 theo thứ tự slot cố định `agent_names`."""
+        """Chuyển dict reward của environment thành mảng `(N,)` float32 theo thứ tự slot cố định."""
         return np.array([rewards.get(name, 0.0) for name in agent_names], dtype=np.float32)
 
-    def _contact_phi(self, obs: torch.Tensor) -> torch.Tensor:
-        """Thế năng tiếp xúc Phi_{i,t} = -d_{i,t} / d_max in [-1, -1/d_max]."""
-        enemy_mask = obs[..., ENEMY_PRESENCE] > 0.5
-        dist_grid = torch.where(enemy_mask, CHEBYSHEV_DIST, self._contact_d_max)
-        min_dist = dist_grid.amin(dim=(1, 2))
-        return -min_dist / self._contact_d_max
+    def _contact_potential(self, obs: torch.Tensor) -> torch.Tensor:
+        """Thế năng tiếp xúc `-min_distance / contact_max_distance` trên tensor `(..., 13, 13, 7)`."""
+        enemy_mask = obs[..., ENEMY_PRESENCE_CHANNEL] > 0.5
+        distance_grid = torch.where(enemy_mask, CHEBYSHEV_DISTANCE, self._contact_max_distance)
+        min_distance = distance_grid.amin(dim=(-2, -1))
+        return -min_distance / self._contact_max_distance
 
     @torch.no_grad()
-    def compute_dual(
-        self, pre: PreActionContext, post: PostActionContext
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Tách phần thưởng thành 2 thành phần gốc `(r_self (N,), r_team ())` trên DEVICE.
+    def compute_batch(
+        self,
+        pre_obs: torch.Tensor | np.ndarray,
+        post_obs: torch.Tensor | np.ndarray,
+        raw_rewards: torch.Tensor | np.ndarray,
+        dones: torch.Tensor | np.ndarray,
+        done_states: torch.Tensor | np.ndarray | None = None,
+        done_indices: list[int] | np.ndarray | None = None,
+        episode_steps: torch.Tensor | np.ndarray | None = None,
+    ) -> torch.Tensor:
+        """Tính 1 tensor phần thưởng hợp nhất `(E, N)` trên `DEVICE` sau khi simulate xong toàn bộ `E` environments."""
+        del episode_steps
+        pre_obs_tensor = torch.as_tensor(pre_obs, dtype=torch.float32, device=DEVICE)
+        post_obs_tensor = torch.as_tensor(post_obs, dtype=torch.float32, device=DEVICE)
+        rewards = torch.as_tensor(raw_rewards, dtype=torch.float32, device=DEVICE)
 
-        - `r_self`: phần thưởng cá nhân `R^env_{i,t} + alpha_{i,t}(C_{i,t} + L_{i,t} + W_{i,t})`.
-        - `r_team`: phần thưởng tập thể `1[t=T] * O_T` (0.0 ở các bước chưa kết thúc).
-        """
-        pre_alive = pre.alive.to(dtype=torch.float32)
-        r_self = post.raw_rewards * pre_alive
+        # Mặt nạ còn sống trước bước [E, N]; lọc sạch phần thưởng của agent đã chết
+        pre_alive_bool = pre_obs_tensor[..., OBSERVATION_CENTER, OBSERVATION_CENTER, ALLY_HP_CHANNEL] > 0.0
+        post_alive_bool = post_obs_tensor[..., OBSERVATION_CENTER, OBSERVATION_CENTER, ALLY_HP_CHANNEL] > 0.0
+        pre_alive_mask = pre_alive_bool.to(dtype=torch.float32)  # (E, N)
+        rewards = rewards * pre_alive_mask
+        if not self._use_custom_reward:
+            return rewards
 
-        # C: Thế năng tiếp xúc (Contact PBRS)
+        # Bước 1: Thế năng tiếp cận dựa trên khoảng cách Chebyshev tới kẻ địch gần nhất
         if self._contact_potential_reward != 0.0:
-            phi_pre = self._contact_phi(pre.obs)
-            phi_post = self._contact_phi(post.obs)
-            c_rew = self._contact_potential_reward * (self._contact_gamma * phi_post - phi_pre)
-            r_self = r_self + pre_alive * c_rew
+            potential_pre = self._contact_potential(pre_obs_tensor)    # (E, N)
+            potential_post = self._contact_potential(post_obs_tensor)  # (E, N)
+            contact_reward = self._contact_potential_reward * (
+                self._contact_gamma * potential_post - potential_pre
+            )
+            rewards = rewards + pre_alive_mask * contact_reward
 
-        # L: Thưởng hồi máu theo lượng HP thực tăng khi x_t < theta
+        # Bước 2: Thưởng hồi phục HP thực tế khi máu trước bước còn thấp hơn ngưỡng
         if self._healing_reward != 0.0:
-            pre_hp = pre.obs[:, CENTER, CENTER, ALLY_HP]
-            post_hp = post.obs[:, CENTER, CENTER, ALLY_HP]
+            pre_hp = pre_obs_tensor[..., OBSERVATION_CENTER, OBSERVATION_CENTER, ALLY_HP_CHANNEL]    # (E, N)
+            post_hp = post_obs_tensor[..., OBSERVATION_CENTER, OBSERVATION_CENTER, ALLY_HP_CHANNEL]  # (E, N)
             hp_gain = (post_hp - pre_hp).clamp(min=0.0)
-            l_rew = self._healing_reward * hp_gain * (pre_hp < self._healing_hp_threshold).to(dtype=torch.float32)
-            r_self = r_self + pre_alive * l_rew
+            healing_bonus = (
+                self._healing_reward
+                * hp_gain
+                * (pre_hp < self._healing_hp_threshold).to(dtype=torch.float32)
+            )
+            rewards = rewards + pre_alive_mask * healing_bonus
 
-        # W: Phạt dồn cụm khi có >= 2 đồng minh ở 4 ô cardinal
+        # Bước 3: Phạt trực tiếp mỗi bước đứng trên vùng đỏ
+        if self._red_zone_penalty != 0.0:
+            on_red_zone = (
+                post_obs_tensor[..., OBSERVATION_CENTER, OBSERVATION_CENTER, RED_ZONE_CHANNEL] > 0.5
+            ).to(dtype=torch.float32)
+            rewards = rewards + pre_alive_mask * post_alive_bool.to(dtype=torch.float32) * (
+                self._red_zone_penalty * on_red_zone
+            )
+
+        # Bước 4: Phạt dồn cụm dựa theo số đồng minh ở 4 ô kề cardinal
         if self._crowding_penalty != 0.0:
-            n_adj = (post.obs[:, CARDINAL_Y, CARDINAL_X, ALLY_PRESENCE] > 0.5).sum(dim=1).to(dtype=torch.float32)
-            w_pen = self._crowding_penalty * (n_adj - 1.0).clamp(min=0.0) / 3.0
-            r_self = r_self + pre_alive * w_pen
+            adjacent_allies = (
+                post_obs_tensor[..., CARDINAL_ROWS, CARDINAL_COLS, ALLY_PRESENCE_CHANNEL] > 0.5
+            ).sum(dim=-1).to(dtype=torch.float32)  # (E, N)
+            crowding_cost = self._crowding_penalty * (adjacent_allies - 1.0).clamp(min=0.0) / 3.0
+            rewards = rewards + pre_alive_mask * crowding_cost
 
-        # O: Thưởng kết quả trận ở bước kết thúc T (scalar dùng chung cho toàn đội)
-        r_team = torch.zeros((), dtype=torch.float32, device=DEVICE)
-        if post.done and self._outcome_reward != 0.0:
-            own_alive = int((post.state[..., ALLY_PRESENCE] > 0.5).sum().item())
-            enemy_alive = int((post.state[..., ENEMY_PRESENCE] > 0.5).sum().item())
-            if enemy_alive == 0 and own_alive > 0:
-                outcome = self._outcome_reward
-            elif own_alive == 0 and enemy_alive > 0:
-                outcome = -self._outcome_reward
-            elif own_alive > 0 and enemy_alive > 0:
-                own_hp = post.state[..., ALLY_HP].sum()
-                enemy_hp = post.state[..., ENEMY_HP].sum()
-                adv = (own_hp - enemy_hp) / (own_hp + enemy_hp).clamp(min=1e-8)
-                outcome = self._outcome_reward * self._timeout_outcome_scale * adv
-            else:
-                outcome = 0.0
-            r_team = torch.as_tensor(outcome, dtype=torch.float32, device=DEVICE)
+        # Bước 5: Thưởng/phạt kết quả trận ở bước kết thúc episode (thắng/thua tuyệt đối và phạt theo tỉ số HP khi timeout)
+        episode_done_bool = torch.as_tensor(dones, dtype=torch.bool, device=DEVICE)  # (E,)
+        terminal_agent_mask = episode_done_bool.unsqueeze(-1) & pre_alive_bool       # (E, N)
+        if done_indices is None:
+            terminal_env_indices = torch.nonzero(episode_done_bool, as_tuple=False).reshape(-1)
+        else:
+            terminal_env_indices = torch.as_tensor(done_indices, dtype=torch.long, device=DEVICE).reshape(-1)
 
-        return r_self, r_team
+        if terminal_env_indices.numel() > 0 and self._outcome_reward != 0.0 and done_states is not None:
+            states_done = torch.as_tensor(done_states, dtype=torch.float32, device=DEVICE)  # (K, 45, 45, 7)
+            own_alive = (states_done[..., ALLY_PRESENCE_CHANNEL] > 0.5).sum(dim=(-2, -1))    # (K,)
+            enemy_alive = (states_done[..., ENEMY_PRESENCE_CHANNEL] > 0.5).sum(dim=(-2, -1)) # (K,)
+            own_hp = states_done[..., ALLY_HP_CHANNEL].sum(dim=(-2, -1))                     # (K,)
+            enemy_hp = states_done[..., ENEMY_HP_CHANNEL].sum(dim=(-2, -1))                  # (K,)
+            hp_advantage = (own_hp - enemy_hp) / (own_hp + enemy_hp).clamp(min=1e-8)         # (K,)
+            outcome = torch.where(
+                (enemy_alive == 0) & (own_alive > 0),
+                torch.full_like(hp_advantage, self._outcome_reward),
+                torch.where(
+                    (own_alive == 0) & (enemy_alive > 0),
+                    torch.full_like(hp_advantage, -self._outcome_reward),
+                    torch.where(
+                        (own_alive > 0) & (enemy_alive > 0),
+                        self._outcome_reward * self._timeout_outcome_scale * hp_advantage,
+                        torch.zeros_like(hp_advantage),
+                    ),
+                ),
+            )  # (K,)
+            rewards[terminal_env_indices] = rewards[terminal_env_indices] + (
+                terminal_agent_mask[terminal_env_indices].to(dtype=torch.float32) * outcome.unsqueeze(-1)
+            )
+
+        return rewards
 
     @torch.no_grad()
-    def compute(self, pre: PreActionContext, post: PostActionContext) -> torch.Tensor:
-        """Tính R_{i,t} = r_self_{i,t} + alpha_{i,t} * r_team_t. Trả về Tensor (N,) float32 trên DEVICE."""
-        r_self, r_team = self.compute_dual(pre, post)
-        if post.done and self._outcome_reward != 0.0:
-            pre_alive = pre.alive.to(dtype=torch.float32)
-            return r_self + pre_alive * r_team
-        return r_self
+    def compute(self, pre_context: PreActionContext, post_context: PostActionContext) -> torch.Tensor:
+        """Tính phần thưởng hợp nhất `(N,)` cho một môi trường đơn lẻ."""
+        needs_terminal_state = post_context.done and post_context.state is not None
+        done_states = post_context.state.unsqueeze(0) if needs_terminal_state else None
+        rewards = self.compute_batch(
+            pre_obs=pre_context.obs.unsqueeze(0),
+            post_obs=post_context.obs.unsqueeze(0),
+            raw_rewards=post_context.raw_rewards.unsqueeze(0),
+            dones=np.array([post_context.done], dtype=bool),
+            done_states=done_states,
+            done_indices=[0] if needs_terminal_state else [],
+        )
+        return rewards.squeeze(0)
 
     __call__ = compute

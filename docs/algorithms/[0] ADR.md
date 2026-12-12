@@ -16,6 +16,8 @@
 
 > **Cập nhật nhánh MAPPO (`notebooks/Policy-based/mappo.v1.ipynb` — MAPPO Baseline v1.0, xem `ADR-005`):** Nhánh `src/algorithms/mappo/` được thiết kế lại từ đầu theo kiến trúc **Shared Decentralized Actor + Centralized Dual-Value Critic** (`ObsEncoder [B,N,7,13,13]→[B,N,128]` dùng chung, `StateEncoder [B,7,45,45]→[B,128]` dùng AvgPool+MaxPool 3×3 + Residual CNN + GAP, `TeamValueHead(S)` + `IndividualValueHead(S, O_i)`, tách 2 GAE `self`/`team` và kết hợp $\hat{A}_{t,i}=\alpha\hat{A}_{t,i}^{self}+(1-\alpha)\hat{A}_t^{team}$). Lược bỏ toàn bộ thành phần nâng cao (`Transformer`, `2D RoPE`, `Cross-Attention`, `ActionEncoder`, `PopArt`, `Adaptive KL`, `channels_last`, `torch.compile`) để làm mốc baseline sạch trước khi ablation `v1.1–v1.5`.
 
+> **Cập nhật nhánh MAPPO thử nghiệm (`notebooks/Policy-based/mappo/mappo.v0.ipynb`, `notebooks/Policy-based/mappo/mappo.v2.1.ipynb` — xem `ADR-009`):** Bốn điều chỉnh đồng thời dựa trên đường cong `[easy]` của `mappo.v2.1`: (1) tăng gấp đôi hệ số ActionMask Auxiliary (`validity_loss_coef = 0.02`, `invalid_mass_loss_coef = 0.01`); (2) áp dụng lịch **Actor Fast-then-Slow** thuần tuần hoàn chu kỳ 5 iter (`1.5×` epochs fast / `0.5×` epochs slow, Critic giữ nguyên `epochs`); (3) tách **LR riêng cho Critic** cao hơn Actor (`5.0e-4 → 1.5e-4` so với `3.0e-4 → 1.0e-4`); (4) giảm tỷ lệ đối thủ Heuristic xuống `0.15` (`15%` Heuristic / `85%` Snapshot PFSP) và hạ `heuristic_hit_rate_start` về `0.0`.
+
 ---
 
 ## Phần C. Nhật ký Tiến hóa Thiết kế (Append-Only ADR Log)
@@ -199,6 +201,57 @@
 - **3. Kết quả kỳ vọng & Chỉ số kiểm chứng ở `report/checkpoint/pqn_qmix/v1/` và `report/checkpoint/qmix/v8/`:**
   - `qmix.v8` giữ vững đỉnh cao `~90%–98% Win` trên `hard_to_hard` đồng thời kéo `easy_to_easy` và `easy_to_hard` vọt từ `20% / 48%` lên `80%–95%+` (`ind_loss` Easy hội tụ `< 0.04`).
   - `pqn_qmix.v1` đạt thông lượng vượt trội (`> 250,000` tổng bước môi trường không nghẽn Replay Buffer), đường cong `loss` và `win` hội tụ mượt tương đương MAPPO, cung cấp bằng chứng thực nghiệm đối chứng đắt giá giữa *Off-Policy Stabilized OW-QMIX* và *Parallelised On-Policy $Q(\lambda)$ QMIX (ICLR 2025)* cho báo cáo IEEE.
+
+---
+
+### ADR-009 — Actor Fast-then-Slow, Critic LR riêng, Aux Mask ×2 & giảm Heuristic cho MAPPO thử nghiệm (`mappo.v0` / `mappo.v2.1`)
+- **Ngày & Phạm vi thực hiện:** `2026-12-12` — Điều chỉnh trực tiếp hai notebook thử nghiệm `notebooks/Policy-based/mappo/mappo.v2.1.ipynb` và `notebooks/Policy-based/mappo/mappo.v0.ipynb` (không thay đổi `src/algorithms/mappo/` và các file đồng bộ trong `scripts/sync_notebooks.py`).
+- **1. Bằng chứng thực nghiệm (Biểu đồ `[easy]` của `mappo.v2.1` do người dùng cung cấp; chưa có checkpoint trong `report/checkpoint/mappo/`):**
+  - `Invalid Mass Loss` dao động mạnh trong khoảng `0.5–2.3` suốt `~96,000` bước môi trường mà không có xu hướng giảm về `0`; `Invalid Prob Mass` duy trì ở mức `0.25–0.60`, trong khi `Validity BCE` giảm chậm từ `0.68` về `~0.20`.
+  - `Self Critic Loss` dao động lớn và xuất hiện các đỉnh tăng vọt (`~0.60`) quanh mốc `70,000` bước, trong khi `Actor PPO Loss` dao động sát `0` (`~0.00`).
+- **2. Chẩn đoán nguyên nhân gốc rễ:**
+  1. *Tín hiệu phạt hành động bất hợp lệ quá yếu:* `validity_loss_coef = 0.01` và `invalid_mass_loss_coef = 0.005` không đủ lớn so với `pg_loss` và `entropy` bonus, khiến Actor không dồn đủ gradient để triệt tiêu xác suất chọn ô không hợp lệ (`raw_logits`).
+  2. *Critic bám chậm theo sự dịch chuyển policy (Two-Timescale Bottleneck):* Critic dùng chung tốc độ học với Actor (`3.0e-4 → 1.0e-4`) và cập nhật cùng số epoch, nên trong bối cảnh non-stationary self-play, ước lượng giá trị không theo kịp policy mới, gây phương sai GAE cao và làm `Self Critic Loss` giật mạnh.
+  3. *Nhiễu phân phối đối thủ Heuristic sớm:* Tỷ lệ `heuristic_opponent_ratio = 0.35` cùng `heuristic_hit_rate_start = 0.2` tạo áp lực chiến thuật cứng ngay từ giai đoạn đầu warmup/hậu-warmup trước khi Agent học xong di chuyển và mặt nạ hành động cơ bản.
+- **3. Thay đổi đề xuất & Cơ sở lý thuyết MARL:**
+  1. **Nhân đôi hệ số ActionMask Auxiliary:** Tăng `validity_loss_coef: 0.01 → 0.02` và `invalid_mass_loss_coef: 0.005 → 0.01` để tăng tỷ trọng gradient lên đầu dự đoán tính hợp lệ và phạt khối lượng xác suất rơi vào hành động bị che trên `raw_logits`.
+  2. **Actor Fast-then-Slow (tham khảo `mappo.v2.2.final.ipynb`):** Thêm `actor_fast_slow_cycle_iterations = 5`, `actor_fast_epoch_multiplier = 1.5`, `actor_slow_epoch_multiplier = 0.5`. Với `mappo.v2.1` (`epochs = 2`), Actor chạy `3` epochs trong 5 iteration pha `fast`, rồi hạ nhiệt xuống `1` epoch trong 5 iteration pha `slow`; với `mappo.v0` (`epochs = 4`), Actor chạy `6` epochs (`fast`) và `2` epochs (`slow`). Critic luôn chạy đủ `epochs` (`2` hoặc `4`) ở mọi iteration. Chu kỳ chạy **thuần tuần hoàn** theo `_fast_slow_step` và **không reset về `fast` khi KL early stop kích hoạt** để bảo toàn hiệu ứng hạ nhiệt; KL early stop chỉ ngắt Actor trong iteration hiện tại.
+  3. **Tăng LR riêng cho Critic (Two-Timescale Actor-Critic):** Giữ nguyên LR Actor (`3.0e-4 → 1.0e-4`, và nhóm `shared` encoder ở `v2.1` đi theo LR Actor); tách LR nhóm Critic lên `5.0e-4 → 1.5e-4` (`critic_lr_start`/`critic_lr_end` ở `v2.1`; `critic_lr`/`critic_lr_end` ở `v0`) cùng chung lịch Cosine Warm Restarts.
+  4. **Giảm tần suất & độ gắt khởi đầu của Heuristic:** Giảm `heuristic_opponent_ratio` về `0.15` (`15%` Heuristic / `85%` Snapshot PFSP, giảm so với `0.35` ở `v2.1` và `0.20` ở `v0`/`v2.2`) và đưa `heuristic_hit_rate_start` từ `0.2` về `0.0` (bắt đầu từ 0% trúng đòn, tăng dần tuyến tính lên 100% tại `heuristic_full_hit_frac = 0.6`).
+- **4. Chỉ số kiểm chứng kỳ vọng ở lần chạy Kaggle tiếp theo:**
+  - `Invalid Prob Mass` giảm đơn điệu xuống `< 0.10` và `Invalid Mass Loss` hạ nhiệt rõ rệt thay vì dao động quanh `1.0–2.3`.
+  - `self_explained_var` / `team_explained_var` (hoặc `explained_variance` ở `v0`) tăng ổn định hơn; các đỉnh `Self Critic Loss` giảm nhờ Critic LR cao hơn và pha `slow` của Actor.
+  - Theo dõi `approx_kl` / `kl_early_stopped` trong pha `fast` để đảm bảo tỷ lệ dừng sớm theo KL không xảy ra liên tục mọi iteration.
+
+---
+
+### ADR-010 — Thiết kế Mới Thuật toán Off-Policy Discrete MASAC (`src/algorithms/masac/` & `notebooks/Policy-based/masac.ipynb`)
+- **Ngày & Phạm vi thực hiện:** `2026-12-12` — Thêm mới hoàn toàn thuật toán **Discrete MASAC** tại `src/algorithms/masac/` (`net.py`, `config.py`, `trainer.py`, `train_loop.py`), bổ sung `DualStateReplayBuffer` vào `src/common/buffers/replay_buffer.py`, đăng ký đồng bộ vào `scripts/sync_notebooks.py` và tạo `notebooks/Policy-based/masac.ipynb`.
+- **1. Tham chiếu nền tảng (`src/algorithms/mappo/net.py` & `ADR-009`):**
+  - Tận dụng hoàn toàn kiến trúc Actor đã chứng minh hiệu quả trên Battle-Zones (`NearbyEncoder 5x5` + `InsightEncoder 13x13->7x7->5x5` + 21 Spatial Action Maps + Action-Conditioned Scorer + `ValidityPredictor` + `ActionEffectivenessMask -1e8`) để bảo toàn hợp đồng TorchScript phi tập trung `float32 (N, 13, 13, 7) -> (N, 21)`.
+  - Áp dụng bộ tinh chỉnh Two-Timescale & Curriculum từ `ADR-009` đồng bộ sang bối cảnh Off-Policy Actor-Critic.
+- **2. Thay đổi Kiến trúc & Cơ chế Tối ưu hóa cho Discrete MASAC:**
+  1. **Twin Dueling Spatial Q-Critics (`MASACQCritic` ×2 + Polyak Target ×2, `tau = 0.005`):** Thay thế State-Value Critic $V(s, o_i)$ của MAPPO bằng cặp Q-Critic độc lập $Q_1(s, o_i, a), Q_2(s, o_i, a) \in \mathbb{R}^{21}$ dùng `StateCritic` (`fine 15x15x9` + `coarse 9x9x9` + `LayerNorm`) và `ObservationQCritic` (kết hợp nhánh toàn cục `GAP + state_vector` với nhánh căn chỉnh không gian 21 tọa độ đích trên lưới `5x5`, chuẩn hóa Dueling theo trung bình các hành động hợp lệ).
+  2. **Lý thuyết Soft Actor-Critic rời rạc (Christodoulou 2019) + Safe Masking + Auto-$\alpha$ thích ứng:** Actor tối ưu phân phối đầy đủ $\pi(a|o_i)$ qua kỳ vọng $\sum_a \pi(a|o_i)[\alpha \log\pi(a|o_i) - \min(Q_1, Q_2)]$, tránh hoàn toàn phương sai lấy mẫu hành động và zero-out xác suất/log-prob trên hành động bất hợp lệ để không phát sinh `0 * (-1e8)`. Hệ số nhiệt $\alpha \in [10^{-4}, 0.5]$ tự điều chỉnh theo mục tiêu entropy động dựa trên số hành động hợp lệ $\bar{\mathcal{H}}_i = \eta(t)\log(\max(1, K_i))$ với $\eta(t): 0.55 \to 0.20$.
+  3. **RLPD-style Mixed Sampling (`DualStateReplayBuffer`, `fresh_sample_ratio = 0.35`, `float16` VRAM):** Thu thập `4 × 32 = 128` env-steps/iter (chỉ gọi Actor khi bước môi trường, bỏ qua Critic ở pha rollout để tăng thông lượng), lưu trữ nén `float16` trên GPU với Truncation Bootstrapping chuẩn xác, và lấy mẫu pha trộn `35%` dữ liệu tươi + `65%` dữ liệu Replay kết hợp `LayerNorm` + Huber TD Loss (`beta = 1.0`, `q_target_clip = 15.0`) và tăng cường HFlip/VFlip đồng bộ.
+  4. **Two-Timescale + Actor Fast-then-Slow + ActionMask Aux ×2 + Curriculum Heuristic nhẹ:** Critic LR (`5.0e-4 -> 1.0e-4`) cao hơn Actor LR (`1.5e-4 -> 3.0e-5`); Actor chạy chu kỳ tuần hoàn 5 iter `fast` (`3` epochs) / 5 iter `slow` (`1` epoch) trong khi Critic luôn chạy `2` epochs; `validity_loss_coef = 0.02`, `invalid_mass_loss_coef = 0.01`; giảm `heuristic_opponent_ratio = 0.10` (`10%` Heuristic / `90%` Snapshot PFSP) và đặt `heuristic_hit_rate_start = 0.0` (tăng dần tuyến tính lên `1.0` tại `60%` tiến độ).
+- **3. Chỉ số kiểm chứng:**
+  - `python scripts/sync_notebooks.py --check` đạt `[PASS]` trên toàn bộ notebook.
+  - Smoke test `train_one_setting("easy", ...)` chạy ổn định không `NaN`/`Inf` ở `masked_logits`, `Q1/Q2`, `alpha`, `entropy`, xuất TorchScript `save_policy` đạt `(81, 13, 13, 7) -> (81, 21)` trên CPU.
+
+---
+
+### ADR-011 — Đồng bộ Config từ `mappo.v2.1`, Khử Ái lực Vùng Đỏ & Bỏ Phạt Cuối Episode cho MAPPO / MATRPO / MASAC
+- **Ngày & Phạm vi thực hiện:** `2026-12-12` — Cập nhật `src/common/reward_shaper.py`, `src/algorithms/mappo/config.py`, `src/algorithms/matrpo/config.py`, `src/algorithms/masac/config.py` và đồng bộ sang 3 notebook `notebooks/Policy-based/mappo.ipynb`, `matrpo.ipynb`, `masac.ipynb`.
+- **1. Chẩn đoán vấn đề trước đó:**
+  - Các mô hình đều có xu hướng ưu tiên đứng trên vùng đỏ hơn vùng xanh vì: (a) `RewardShaper` không phạt trực tiếp `RED_ZONE_CHANNEL` và `healing_bonus` (`0.5 × 0.02 = +0.01`, chỉ khi `HP < 0.6`) quá bé so với `+2.0` hit / `+5.0` kill, tạo tương quan giả giữa kênh 5 và khu vực giao tranh trung tâm; (b) `apply_terminal_outcome_on_agent_death = True` kết hợp `duration_penalty` chỉ áp lên người sống sót tạo động cơ ngược khiến agent chết sớm khi đội dẫn trước nhận lãi ròng dương và miễn `duration_penalty`.
+- **2. Thay đổi triển khai:**
+  1. **Trích xuất & đồng bộ bộ tham số nền từ `mappo.v2.1.ipynb`** cho cả MAPPO, MATRPO, MASAC: `num_envs = 8`, `max_cycles = 300`, `step_reward = -0.01`, `dead_penalty = -2.0`, `attack_penalty = -0.1`, `attack_opponent_reward = 0.6`, `actor_lr = 3.0e-4 → 1.0e-4`, `critic_lr = 5.0e-4 → 1.5e-4`, `minibatch_steps = 12` (MAPPO/MATRPO), `validity_loss_coef = 0.02`, `invalid_mass_loss_coef = 0.01`, `heuristic_opponent_ratio = 0.15`, `heuristic_hit_rate_start = 0.0`.
+  2. **Tăng thưởng hồi máu & Phạt trực tiếp vùng đỏ (`RewardShaper`):** Tăng `healing_reward: 0.5 → 4.0`, tăng ngưỡng nhận thưởng `healing_hp_threshold: 0.6 → 0.85` (vùng xanh nhận `+0.08`/bước so với `+0.04` ở ô thường khi bị thương), và bổ sung `red_zone_penalty = -0.05` trừ trực tiếp mỗi bước agent còn sống đứng trên `RED_ZONE_CHANNEL`.
+  3. **Bỏ hoàn toàn cơ chế thưởng/phạt cuối episode:** Loại bỏ `outcome_reward`, `timeout_outcome_scale`, `apply_terminal_outcome_on_agent_death` và toàn bộ `duration_penalty` khỏi `RewardShaperConfig` và `RewardShaper`.
+- **3. Chỉ số kiểm chứng:**
+  - `python scripts/sync_notebooks.py --check` đạt `[PASS]` trên tất cả 6 notebook.
+  - Kiểm thử đơn vị `RewardShaper.compute_batch` xác nhận: đứng vùng đỏ bị trừ đúng `-0.05`, hồi máu ở `HP = 0.80 < 0.85` nhận đúng `4.0 × hp_gain`, và không phát sinh thưởng/phạt cuối episode khi `dones = True`.
 
 ---
 

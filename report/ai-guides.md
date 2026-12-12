@@ -27,7 +27,7 @@ scripts/
 
 1. **Cấm tuyệt đối tệp `*.pt`:** Không lưu trọng số mô hình (`.pt`) vào `report/checkpoint/`. CI sẽ **thất bại ngay lập tức** nếu phát hiện bất kỳ tệp `*.pt` nào.
 2. **Mỗi phiên bản có đúng 1 tệp JSON:** Thư mục `<version>/` phải chứa duy nhất 1 tệp `*_results_A.json` (hoặc `results_A.json`) hợp lệ, có danh sách `rows` và `training_seconds <= 3602.0`.
-3. **Quy ước đặt tên `<version>/`:** Bắt đầu bằng `v<major>` (tùy chọn `.minor`, `.patch` và hậu tố `_<tên>`), ví dụ `v1`, `v1_noone`, `v1.1`, `v2`. Script tự động chọn thư mục có số phiên bản lớn nhất làm **version mới nhất** của thuật toán đó.
+3. **Quy ước đặt tên `<version>/`:** Bắt đầu bằng `v<major>` (tùy chọn `.minor`, `.patch` và hậu tố `_<tên>`), ví dụ `v1`, `v1_noone`, `v1.1`, `v2`. Khi có hai phiên bản đồng hạng hoàn toàn về mọi chỉ số, script ưu tiên phiên bản có số lớn hơn.
 4. **Nhật ký phiên chạy (`run_log.md`):** Lưu các thông số bổ sung ngoài JSON (`Metadata`, `train_tail`, `tactical_behavior_hard`, trạng thái terminal) theo mẫu chuẩn tại Mục 5 bên dưới.
 
 ---
@@ -39,7 +39,8 @@ Script chạy bằng Python 3 chuẩn (không cần thư viện ngoài) và th�
 1. **Kiểm định toàn bộ `report/checkpoint/`:**
    - Xác nhận không có tệp `*.pt`, mỗi phiên bản có đúng 1 tệp JSON hợp lệ và `training_seconds <= 3602.0`.
 2. **Tổng hợp & Xếp hạng:**
-   - Lấy **version mới nhất** của từng thuật toán.
+   - Tạo **Leaderboard toàn bộ phân loại thuật toán** bằng cách lấy **version tốt nhất** làm đại diện cho từng phân loại trong `report/checkpoint/<algorithm>/`.
+   - Sinh **bảng xếp hạng đầy đủ cho từng phân loại** (mỗi phân loại là một mục riêng, liệt kê toàn bộ các version từ cao xuống thấp).
    - Chỉ thống kê kết quả đối đầu `base_policy` cho 3 kịch bản: `hard_to_hard`, `easy_to_hard`, `easy_to_easy`.
    - Sắp xếp bảng từ **Win Rate cao xuống thấp** theo thứ tự ưu tiên: `hard_to_hard` → `easy_to_hard` → `easy_to_easy` (nếu bằng Win Rate ở cùng mức ưu tiên sẽ xét tiếp `K/D` giảm dần).
 3. **Sinh hoặc kiểm tra `report/README.md`:**
